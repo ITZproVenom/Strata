@@ -130,7 +130,7 @@ jobs:
             }
           git diff --exit-code HEAD -- LiveContainer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           app="$RUNNER_TEMP/Strata.xcarchive/Products/Applications/LiveContainer.app"
-          xcrun lipo -verify_arch arm64 "$app/LiveContainer"
+          xcrun lipo "$app/LiveContainer" -verify_arch arm64
           mkdir -p "$RUNNER_TEMP/package/Payload" out
           ditto "$app" "$RUNNER_TEMP/package/Payload/LiveContainer.app"
           # Package only missing legacy compatibility resources from the pinned
@@ -200,7 +200,7 @@ jobs:
           PY
           # Verify the exact packaged dylib, not the unstripped build product.
           unzip -p "out/$IPA_NAME" Payload/LiveContainer.app/Frameworks/ZSign.dylib > "$RUNNER_TEMP/packaged-ZSign.dylib"
-          xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/packaged-ZSign.dylib"
+          xcrun lipo "$RUNNER_TEMP/packaged-ZSign.dylib" -verify_arch arm64
           xcrun nm -arch arm64 -gU "$RUNNER_TEMP/packaged-ZSign.dylib" > "$RUNNER_TEMP/zsign-exports.txt"
           grep -E '[[:space:]]T[[:space:]]+_StrataCopyVerifiedMachOIdentity$' "$RUNNER_TEMP/zsign-exports.txt"
           (cd out && shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
