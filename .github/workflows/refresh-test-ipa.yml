@@ -84,7 +84,15 @@ jobs:
             https://github.com/krzyzanowskim/OpenSSL/releases/download/3.6.5000/OpenSSL.xcframework.zip
           (cd "$RUNNER_TEMP" && echo 'f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea  OpenSSL.zip' | shasum -a 256 -c -)
           unzip -q "$RUNNER_TEMP/OpenSSL.zip" -d "$RUNNER_TEMP/openssl"
-          mv "$RUNNER_TEMP/openssl/OpenSSL.xcframework" Dependencies/OpenSSL.xcframework
+          openssl_xcf="$RUNNER_TEMP/openssl/OpenSSL.xcframework"
+          # OpenSSL 3.6.5000's independently checked, SHA-pinned release is
+          # signed by Goodnotes Limited. Keep integrity AND signer verification.
+          codesign --verify --strict --verbose=2 "$openssl_xcf"
+          codesign --display --verbose=4 "$openssl_xcf" > "$RUNNER_TEMP/openssl-signature.txt" 2>&1
+          cat "$RUNNER_TEMP/openssl-signature.txt"
+          grep -Fx 'TeamIdentifier=C88F57F4TJ' "$RUNNER_TEMP/openssl-signature.txt"
+          grep -Fx 'Authority=Apple Distribution: Goodnotes Limited (C88F57F4TJ)' "$RUNNER_TEMP/openssl-signature.txt"
+          mv "$openssl_xcf" Dependencies/OpenSSL.xcframework
 
       - name: Archive unsigned iPhone app using the checked-in SwiftPM lock
         run: |
@@ -94,7 +102,21 @@ jobs:
             -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
             -derivedDataPath "$RUNNER_TEMP/derived" -archivePath "$RUNNER_TEMP/Strata.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO > "$RUNNER_TEMP/xcode-build.log" 2>&1 || {
-              tail -n 180 "$RUNNER_TEMP/xcode-build.log"; exit 1;
+              echo '::group::Full Xcode error and XCFramework diagnostics'
+              # Report every matching diagnostic and its nearby command output,
+              # even when the final build tail has scrolled past the real error.
+              LC_ALL=C grep -Ein -C 5 \
+                -e '(^|[[:space:]])(fatal error|error|fatal):' \
+                -e 'ProcessXCFramework|builtin-process-xcframework|Multiple commands produce' \
+                -e 'XCFramework.*(signature|failed|not found|invalid|missing|could not|cannot)' \
+                -e '(signature|certificate).*(expired|fail|invalid|mismatch|cannot|could not)|expected signature|unexpected signature' \
+                -e 'Unable to find|Could not resolve|The following build commands failed' \
+                "$RUNNER_TEMP/xcode-build.log" || true
+              echo '::endgroup::'
+              echo '::group::Xcode log tail'
+              tail -n 180 "$RUNNER_TEMP/xcode-build.log"
+              echo '::endgroup::'
+              exit 1;
             }
           git diff --exit-code HEAD -- LiveContainer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           app="$RUNNER_TEMP/Strata.xcarchive/Products/Applications/LiveContainer.app"
