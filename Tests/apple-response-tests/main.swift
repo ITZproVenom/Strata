@@ -94,6 +94,38 @@ import FoundationNetworking
         // Required account metadata remains required; normalizing the ID cannot fabricate an account.
         let missingEmail = try AppleResponseDecoder.developerDictionary(in:["developer":["personId":"123"]])
         check((try? JSONDecoder().decode(Account.self, from:JSONSerialization.data(withJSONObject:missingEmail))) == nil,"missing account email remains invalid")
+        let row:[String:Any] = ["identifier":"fixture.example", "appIdId":"opaqueA"]
+        let second:[String:Any] = ["identifier":"fixture.*", "appIdId":"opaqueB", "name":123]
+        let list = try AppleResponseDecoder.appIDInventory(in:["resultCode":0,"appIds":[row,second]])
+        check(list.count == 2,"valid rows incl wildcard and irrelevant optional fields")
+        let emptyList = try AppleResponseDecoder.appIDInventory(in:["resultCode":0,"appIds":[]])
+        check(emptyList.isEmpty,"explicit empty inventory is meaningful")
+        let existing = try AppleResponseDecoder.exactAppID(in:list,matching:"fixture.example")
+        check(existing?["appIdId"] as? String == "opaqueA","exact existing ID")
+        let absent = try AppleResponseDecoder.exactAppID(in:list,matching:"fixture.other")
+        check(absent == nil,"explicitly absent exact ID in valid list")
+        for malformed:[String:Any] in [["resultCode":0],["resultCode":0,"appIds":"never-log-this"],
+                                         ["resultCode":0,"appIds":[row,["identifier":"never-log-this"]]],
+                                         ["resultCode":0,"appIds":[row,["appIdId":"opaqueC"]]],
+                                         ["resultCode":0,"appIds":[row,["identifier":"","appIdId":"opaqueC"]]],
+                                         ["resultCode":0,"appIds":[row,["identifier":"fixture.second","appIdId":" "]]],
+                                         ["resultCode":0,"appIds":[row,row]],
+                                         ["resultCode":0,"appIds":[row,["identifier":"FIXTURE.EXAMPLE","appIdId":"opaqueC"]]],
+                                         ["resultCode":0,"appIds":[row,["identifier":"fixture.other","appIdId":"OPAQUEA"]]],
+                                         ["resultCode":8220,"appIds":[row]], ["resultCode":0,"appIds":[row],"error":"never-log-this"]] {
+            do { _ = try AppleResponseDecoder.appIDInventory(in:malformed); preconditionFailure("invalid inventory accepted") }
+            catch let e as AppleResponseFailure { check(e.operation == .appIDs && !e.localizedDescription.contains("never-log-this"),"missing/malformed/ambiguous inventory rejected") }
+        }
+        do { _ = try AppleResponseDecoder.exactAppID(in:list,matching:"FIXTURE.EXAMPLE"); preconditionFailure("case alias treated as absent") }
+        catch let e as AppleResponseFailure { check(e.operation == .appIDs,"case alias denied, not missing") }
+        let added = try AppleResponseDecoder.returnedAppID(in:["resultCode":0,"appId":["identifier":"fixture.other","appIdId":"opaqueC"]],matching:"fixture.other",existing:list)
+        check(added["appIdId"] as? String == "opaqueC","exact newly returned App ID")
+        for reply:[String:Any] in [["resultCode":0,"appId":["identifier":"fixture.wrong","appIdId":"opaqueC"]],
+                                    ["resultCode":0,"appId":["identifier":"fixture.other","appIdId":"opaqueA"]],
+                                    ["resultCode":0,"appId":["identifier":"fixture.other"]], ["resultCode":0]] {
+            do { _ = try AppleResponseDecoder.returnedAppID(in:reply,matching:"fixture.other",existing:list); preconditionFailure("mismatched registration accepted") }
+            catch let e as AppleResponseFailure { check(e.operation == .appIDRegistration,"mismatched registration response rejected") }
+        }
         let task = Task { () -> Bool in
             try? await Task.sleep(nanoseconds:10_000_000_000)
             do { _ = try AppleResponseDecoder.decode(plist(["resultCode":0]), response:http(200), operation:.account,format:.plist); return false }

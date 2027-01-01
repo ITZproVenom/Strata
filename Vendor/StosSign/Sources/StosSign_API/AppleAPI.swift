@@ -193,11 +193,7 @@ public final class AppleAPI: Sendable {
         
         let response = try await sendRequestWithURL(requestURL: url, additionalParameters: nil, session: session, team: team)
         
-        try AppleResponseDecoder.validateNoDenial(in: response, operation: .appIDs)
-        guard let array = response["appIds"] as? [[String: Any]] else {
-            throw AppleResponseFailure(operation: .appIDs, reason: .missingFields,
-                                       resultCode: AppleResponseDecoder.resultCode(in: response))
-        }
+        let array = try AppleResponseDecoder.appIDInventory(in: response)
         
         let appIDs = array.compactMap { AppID(responseDictionary: $0) }
         

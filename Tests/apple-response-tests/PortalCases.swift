@@ -20,6 +20,9 @@ import FoundationNetworking
             catch let e as StrataAddonError {
                 check(safe(e.localizedDescription) && e.text.contains("provisioning profile"), "typed safe context")
                 if let expectedCode { check(e.text.contains("(\(expectedCode))"), "numeric recovery code preserved") }
+            } catch let e as AppleResponseFailure {
+                check(failure is AppleResponseFailure && safe(e.localizedDescription) && e.operation == .profile, "HTTP response remains typed, not eligible for protocol recovery")
+                if let expectedCode { check(e.resultCode == expectedCode, "diagnostic code retained without authorizing recovery") }
             } catch { preconditionFailure("unexpected error type") }
             check(api.requests == previous + 1, "exactly one request")
             check(StrataRefreshLog.events.allSatisfy(safe), "safe persisted status")
@@ -38,6 +41,14 @@ import FoundationNetworking
         check(owner.signoutCount == 1,"only confirmed protocol expiry calls existing signout policy")
         await denied(reply:[:],failure:AppleResponseFailure(operation:.profile,reason:.httpStatus,httpStatus:503,resultCode:1100),expectedCode:1100)
         check(owner.signoutCount == 1,"HTTP failure never clears saved sign-in")
+        for code in [8220, 35, 7460] {
+            await denied(reply:[:],failure:AppleResponseFailure(operation:.profile,reason:.httpStatus,httpStatus:503,resultCode:code),expectedCode:code)
+            // Production registration/recovery branches accept ONLY StrataAddonError protocol codes.
+            api.failure = AppleResponseFailure(operation:.profile,reason:.httpStatus,httpStatus:503,resultCode:code)
+            do { _ = try await call(); preconditionFailure("HTTP failure consumed") }
+            catch let error as StrataAddonError where error.text.contains("(\(code))") { preconditionFailure("HTTP failure entered protocol mutation recovery") }
+            catch let error as AppleResponseFailure { check(error.httpStatus == 503 && error.resultCode == code,"HTTP denial cannot provoke protocol recovery") }
+        }
         await denied(reply:[:],failure:URLError(.badServerResponse,userInfo:[NSURLErrorFailingURLStringErrorKey:"https://example.invalid/\(marker)"]),expectedCode:URLError.badServerResponse.rawValue)
         api.failure = URLError(.cancelled,userInfo:[NSURLErrorFailingURLStringErrorKey:marker]); let oldLogs = StrataRefreshLog.events
         do { _ = try await call(); preconditionFailure("cancel not propagated") }
@@ -65,6 +76,21 @@ import FoundationNetworking
             do { _ = try await api.fetchTeamsForAccount(account:account,session:session); preconditionFailure("team denial consumed") }
             catch let e as AppleResponseFailure { check(e.operation == .teams && safe(e.localizedDescription) && api.requests == previous+1,"team denial not consumed, no retry or raw response") }
             catch { preconditionFailure("untyped team denial") }
+        }
+        api.failure = nil
+        let team = Team(name:"Fixture",identifier:"TEST123456",type:.individual,account:account)
+        let row:[String:Any] = ["identifier":"fixture.example","appIdId":"opaqueA"]
+        api.reply = ["resultCode":0,"appIds":[row]]
+        var prior = api.requests
+        let ids = try await owner.registeredAppIDs(session:session,team:team)
+        check(ids.count == 1 && api.requests == prior+1,"actual inventory wrapper returns valid rows with one lookup")
+        api.reply = ["resultCode":"0","appIds":[]]; prior = api.requests
+        let empty = try await owner.registeredAppIDs(session:session,team:team)
+        check(empty.isEmpty && api.requests == prior+1,"actual inventory wrapper distinguishes explicit empty")
+        for reply:[String:Any] in [["resultCode":0],["resultCode":0,"appIds":[row,row]],["resultCode":0,"appIds":[["identifier":marker]]]] {
+            api.reply = reply; prior = api.requests
+            do { _ = try await owner.registeredAppIDs(session:session,team:team); preconditionFailure("inventory could be misread as absence") }
+            catch let e as AppleResponseFailure { check(e.operation == .appIDs && safe(e.localizedDescription) && api.requests == prior+1,"actual missing/ambiguous inventory fails closed") }
         }
         print("\(count) actual portal/teams boundary checks passed")
     }

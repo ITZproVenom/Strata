@@ -182,7 +182,7 @@ extension StrataAppleAccount {
             try Task.checkCancellation()
 
             progress("Registering the app with Apple…", 0.22)
-            let listed = try await portal("ios/listAppIds", session: session, team: team)["appIds"] as? [[String: Any]] ?? []
+            let listed = try await registeredAppIDs(session: session, team: team)
             let profile = try await appProfile(identifier: identifier, name: package.name, extraMemory: extraMemory, listed: listed, session: session, team: team)
             guard profile.certificates.contains(certificate) else {
                 throw StrataAddonError("Apple no longer accepts the certificate on this iPhone. Create one in Apple Account & Signing, refresh Strata, then try again.")
@@ -235,10 +235,14 @@ extension StrataAppleAccount {
     /// The App ID's profile, registering the App ID first when Apple doesn't have it (any more).
     private func appProfile(identifier: String, name: String, extraMemory: Bool, baseline: Date? = nil, beforeMutation: () throws -> Void = {}, listed: [[String: Any]], session: AppleAPISession, team: Team) async throws -> StrataProfile {
         try Task.checkCancellation()
-        var item = listed.first { $0["identifier"] as? String == identifier }
+        var item = try AppleResponseDecoder.exactAppID(in: listed, matching: identifier)
         let appIDName = StrataPackagePolicy.appIDName(name)
-        if item == nil { try beforeMutation(); item = try await portal("ios/addAppId", ["identifier": identifier, "name": appIDName], session: session, team: team)["appId"] as? [String: Any] }
-        guard let id = item?["appIdId"] as? String else { throw StrataAddonError("Apple didn't register an App ID for \(name).") }
+        if item == nil {
+            try beforeMutation()
+            let reply = try await portal("ios/addAppId", ["identifier": identifier, "name": appIDName], session: session, team: team)
+            item = try AppleResponseDecoder.returnedAppID(in: reply, matching: identifier, existing: listed)
+        }
+        guard let id = item?["appIdId"] as? String else { throw AppleResponseFailure(operation: .appIDs, reason: .invalidFields) }
         try Task.checkCancellation()
         var profile = try await freshProfile(id, bundleID: identifier, always: false, baseline: baseline, beforeMutation: beforeMutation, session: session, team: team)
         let memoryKey = "com.apple.developer.kernel.increased-memory-limit"

@@ -364,13 +364,33 @@ enum StrataAnisette {
         guard let list = response["certificates"] as? [[String: Any]] else {
             throw StrataAddonError("Apple didn't return a certificate list. The previous list was kept.")
         }
+        // The inventory is authoritative only if every serial is unambiguous. Do not strip
+        // arbitrary characters from portal input: a malformed target could otherwise appear absent.
+        func canonicalSerial(_ raw: String) -> String? {
+            guard (1...59).contains(raw.utf8.count) else { return nil }
+            let octets = raw.split(separator: ":", omittingEmptySubsequences: false)
+            if octets.count > 1 && (octets.count > 20 || !octets.allSatisfy({ $0.utf8.count == 2 })) { return nil }
+            let compact = octets.joined()
+            guard (1...40).contains(compact.utf8.count),
+                  compact.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else { return nil }
+            let serial = compact.uppercased().drop(while: { $0 == "0" })
+            return serial.isEmpty ? nil : String(serial)
+        }
+        let unreadable = StrataAddonError("Apple returned an invalid or duplicate certificate identity. The previous list was kept.")
+        var seenSerial = Set<String>(), seenID = Set<String>()
         let rows = try list.map { item -> CertificateRow in
-            guard let raw = (item["serialNumber"] as? String) ?? (item["serialNum"] as? String),
-                  !raw.isEmpty, !StrataInstallSigning.normalize(raw).isEmpty else {
-                throw StrataAddonError("Apple returned a certificate without its serial number. The previous list was kept.")
-            }
-            return CertificateRow(id: (item["certificateId"] as? String) ?? raw, name: item["name"] as? String ?? "Development certificate",
-                                  machine: item["machineName"] as? String ?? "", serial: StrataInstallSigning.normalize(raw), rawSerial: raw,
+            let fields = ["serialNumber", "serialNum"].compactMap { item[$0] }
+            guard let raw = fields.first as? String, let serial = canonicalSerial(raw),
+                  fields.allSatisfy({ ($0 as? String).flatMap(canonicalSerial) == serial }),
+                  seenSerial.insert(serial).inserted else { throw unreadable }
+            let id: String
+            if let value = item["certificateId"] {
+                guard let text = value as? String, !text.isEmpty, text == text.trimmingCharacters(in: .whitespacesAndNewlines) else { throw unreadable }
+                id = text
+            } else { id = serial }
+            guard seenID.insert(id).inserted else { throw unreadable }
+            return CertificateRow(id: id, name: item["name"] as? String ?? "Development certificate",
+                                  machine: item["machineName"] as? String ?? "", serial: serial, rawSerial: raw,
                                   expires: item["expirationDate"] as? Date)
         }
         return (list, rows)
@@ -391,6 +411,9 @@ enum StrataAnisette {
     func revoke(_ row: CertificateRow) {
         guard canBeginAccountAction, let requestedTeam = refreshTeamID,
               certificates.contains(where: { $0.id == row.id && $0.rawSerial == row.rawSerial }) else { return }
+        guard !StrataInstallSigning.current.certificateSerials.isEmpty else {
+            status = "Strata couldn't identify its own signing certificate. No certificate was revoked."; return
+        }
         guard !StrataInstallSigning.current.certificateSerials.contains(row.serial) else {
             status = "That certificate signs Strata itself. Revoking it would stop Strata from opening, so Strata won't do it."; return
         }
@@ -400,6 +423,7 @@ enum StrataAnisette {
             do {
                 let (session, team) = try await activeSession()
                 guard team.identifier == requestedTeam,
+                      !StrataInstallSigning.current.certificateSerials.isEmpty,
                       !StrataInstallSigning.current.certificateSerials.contains(row.serial) else {
                     throw StrataAddonError("The team or signing certificate changed. Reload the list and review the certificate again.")
                 }

@@ -155,6 +155,61 @@ public enum AppleResponseDecoder {
         return developer
     }
 
+    /// Require the complete identifier inventory before interpreting absence as permission to register.
+    /// Optional display names and capability fields do not identify a row. Wildcard IDs remain valid
+    /// inventory rows, but are not substitutes for an exact requested bundle ID.
+    public static func appIDInventory(in response: [String: Any]) throws -> [[String: Any]] {
+        try validateNoDenial(in: response, operation: .appIDs)
+        guard let rows = response["appIds"] as? [[String: Any]] else {
+            throw AppleResponseFailure(operation: .appIDs, reason: .missingFields)
+        }
+        try validateAppIDRows(rows, operation: .appIDs)
+        return rows
+    }
+
+    private static func validIdentityField(_ value: Any?) -> String? {
+        guard let value = value as? String, !value.isEmpty,
+              !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return value
+    }
+
+    private static func validateAppIDRows(_ rows: [[String: Any]], operation: AppleResponseOperation) throws {
+        var bundles = Set<String>(), portalIDs = Set<String>()
+        for row in rows {
+            try Task.checkCancellation()
+            guard let bundle = validIdentityField(row["identifier"]), let portal = validIdentityField(row["appIdId"]),
+                  bundles.insert(bundle.lowercased()).inserted, portalIDs.insert(portal.lowercased()).inserted else {
+                throw AppleResponseFailure(operation: operation, reason: .invalidFields)
+            }
+        }
+    }
+
+    /// Missing and ambiguous are distinct. A case alias may not be used as the exact registered ID,
+    /// nor treated as evidence that registration of another ID is necessary.
+    public static func exactAppID(in rows: [[String: Any]], matching identifier: String) throws -> [String: Any]? {
+        try validateAppIDRows(rows, operation: .appIDs)
+        guard let row = rows.first(where: { ($0["identifier"] as? String)?.lowercased() == identifier.lowercased() }) else { return nil }
+        guard row["identifier"] as? String == identifier else {
+            throw AppleResponseFailure(operation: .appIDs, reason: .invalidFields)
+        }
+        return row
+    }
+
+    /// A successful registration response must identify exactly the requested bundle, with an
+    /// unused portal ID, before it may enter the already verified inventory.
+    public static func returnedAppID(in response: [String: Any], matching identifier: String,
+                                     existing rows: [[String: Any]]) throws -> [String: Any] {
+        try validateNoDenial(in: response, operation: .appIDRegistration)
+        guard let row = response["appId"] as? [String: Any] else {
+            throw AppleResponseFailure(operation: .appIDRegistration, reason: .missingFields)
+        }
+        guard row["identifier"] as? String == identifier else {
+            throw AppleResponseFailure(operation: .appIDRegistration, reason: .invalidFields)
+        }
+        try validateAppIDRows(rows + [row], operation: .appIDRegistration)
+        return row
+    }
+
     private static func content(_ response: HTTPURLResponse) -> AppleResponseFailure.Content {
         guard let mime = response.mimeType?.lowercased() else { return .missing }
         if mime == "text/html" || mime == "application/xhtml+xml" { return .html }

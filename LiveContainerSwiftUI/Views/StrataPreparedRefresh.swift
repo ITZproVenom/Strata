@@ -252,8 +252,11 @@ extension StrataAppleAccount {
                 throw StrataAddonError("Strata's own profiles are verified. The remaining Home Screen apps couldn't restore the Apple session. " + error.localizedDescription)
             }
             guard team.identifier == state.teamID else { throw StrataAddonError("Sign in with the team that prepared this refresh.") }
-            guard let listed = try await portal("ios/listAppIds", session: session, team: team)["appIds"] as? [[String: Any]] else {
-                throw StrataAddonError("Apple didn't return the team's app IDs. Strata is refreshed; the remaining apps still need verification.")
+            let listed: [[String: Any]]
+            do { listed = try await registeredAppIDs(session: session, team: team) }
+            catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                throw StrataAddonError("Strata's own profiles are verified. The remaining Home Screen apps couldn't verify Apple's App ID inventory. " + error.localizedDescription)
             }
             let plan = RenewalPlan(session: session, team: team, bundles: [:], profiles: [:], registered: listed)
             let next = await prepareHomeScreenApps(plan: plan, excluding: state.completedApps) { report($0, 0.85) }

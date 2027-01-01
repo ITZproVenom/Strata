@@ -180,9 +180,9 @@ extension StrataAppleAccount {
         } catch let failure as AppleResponseFailure {
             try Task.checkCancellation()
             StrataRefreshLog.add(failure.diagnosticLabel)
-            // An HTTP/format failure is not authority to discard a saved sign-in. Only a successfully
-            // parsed developer-protocol response with explicit resultCode 1100 can expire it below.
-            throw StrataAddonError(failure.localizedDescription)
+            // Keep HTTP/format failures typed and distinct from confirmed protocol denials. They
+            // cannot trigger the expired-session or device-registration recovery paths below.
+            throw failure
         } catch let error as URLError {
             if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
             let label = "Apple: \(operation.rawValue): network error (\(error.errorCode))"
@@ -216,6 +216,16 @@ extension StrataAppleAccount {
         }
         try Task.checkCancellation()
         return reply
+    }
+
+    /// Fetch once and prove the inventory is complete before any caller interprets a missing row.
+    func registeredAppIDs(session: AppleAPISession, team: Team) async throws -> [[String: Any]] {
+        let reply = try await portal("ios/listAppIds", session: session, team: team)
+        do { return try AppleResponseDecoder.appIDInventory(in: reply) }
+        catch let failure as AppleResponseFailure {
+            StrataRefreshLog.add(failure.diagnosticLabel)
+            throw failure
+        }
     }
 
     // MARK: App IDs
@@ -362,20 +372,20 @@ extension StrataAppleAccount {
 
         timings.mark("host-inspection")
         report("Getting new profiles from Apple…", 0.1)
-        var registered = try await portal("ios/listAppIds", session: session, team: team)["appIds"] as? [[String: Any]] ?? []
+        var registered = try await registeredAppIDs(session: session, team: team)
         var profiles: [String: StrataProfile] = [:]   // by App ID
         for identifier in Set(bundles.values.map(\.appID)).sorted() {
             try Task.checkCancellation()
             let users = bundles.values.filter { $0.appID == identifier }
-            if !registered.contains(where: { $0["identifier"] as? String == identifier }) {
+            var selected = try AppleResponseDecoder.exactAppID(in: registered, matching: identifier)
+            if selected == nil {
                 report("Registering Strata's App ID again…", 0.15)
-                guard let made = try await portal("ios/addAppId", ["identifier": identifier, "name": "Strata"], session: session, team: team)["appId"] as? [String: Any] else {
-                    throw StrataAddonError("Apple didn't register the App ID \(identifier).")
-                }
-                registered.append(made)
+                let reply = try await portal("ios/addAppId", ["identifier": identifier, "name": "Strata"], session: session, team: team)
+                let made = try AppleResponseDecoder.returnedAppID(in: reply, matching: identifier, existing: registered)
+                registered.append(made); selected = made
             }
-            guard let item = registered.first(where: { $0["identifier"] as? String == identifier }), let id = item["appIdId"] as? String else {
-                throw StrataAddonError("Apple didn't return the App ID \(identifier).")
+            guard let item = selected, let id = item["appIdId"] as? String else {
+                throw AppleResponseFailure(operation: .appIDs, reason: .invalidFields)
             }
             let missing = { (profile: StrataProfile) in users.flatMap { profile.missing(signed: $0.entitlements, previous: $0.previous) } }
             let previousExpiry = max(users.map(\.previous.expiration).max() ?? .distantPast,
