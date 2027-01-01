@@ -78,7 +78,10 @@ jobs:
           export PATH="$openssl_root/bin:$PATH"
           openssl version | grep -E '^OpenSSL 3\.'
           export CC="$(xcrun --sdk macosx --find clang)"
-          export STRATA_OPENSSL_CFLAGS="-I$openssl_root/include"
+          mac_sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          test -f "$mac_sdk/usr/include/sys/types.h"
+          export SDKROOT="$mac_sdk"
+          export STRATA_OPENSSL_CFLAGS="-isysroot $mac_sdk -I$openssl_root/include"
           export STRATA_OPENSSL_LDFLAGS="-L$openssl_root/lib -Wl,-rpath,$openssl_root/lib"
           python3 Tests/signature-proof-tests/run.py
 
