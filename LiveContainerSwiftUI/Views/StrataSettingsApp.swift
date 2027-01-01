@@ -178,6 +178,8 @@ struct StrataSettingsApp: View {
     }
 
     private var allApps: [LCAppModel] { sharedModel.apps + sharedModel.hiddenApps }
+    // Settings lists must respect the same hidden-app visibility gate as Screen Time.
+    private var visibleApps: [LCAppModel] { sharedModel.isHiddenAppUnlocked ? allApps : sharedModel.apps }
 
     private var entries: [Entry] {
         [
@@ -185,10 +187,10 @@ struct StrataSettingsApp: View {
             Entry(id: "memory", title: "Memory & Signing", symbol: "memorychip", tint: .green, section: "Performance", keywords: "ram memory limit bypass entitlement increased capability apple id") { AnyView(StrataMemorySettings()) },
             Entry(id: "framegen", title: "Frame Generation", symbol: "square.3.layers.3d", tint: .purple, section: "Performance", keywords: "fps frame generation metal 120hz") { AnyView(StrataFrameGenSettings(apps: sharedModel.apps)) },
             Entry(id: "storage", title: "Storage", symbol: "internaldrive", tint: .gray, section: "Performance", keywords: "storage space size cache data") { AnyView(LCStorageManagementView()) },
-            Entry(id: "switcher", title: "App Switcher", symbol: "rectangle.stack", tint: .indigo, section: "Interface", keywords: "switcher three finger multitask pinned running cards") { AnyView(StrataSwitcherSettings(apps: allApps)) },
+            Entry(id: "switcher", title: "App Switcher", symbol: "rectangle.stack", tint: .indigo, section: "Interface", keywords: "switcher three finger multitask pinned running cards") { AnyView(StrataSwitcherSettings(apps: visibleApps)) },
             Entry(id: "display", title: "External Display", symbol: "tv.fill", tint: .blue, section: "Interface", keywords: "external display tv monitor hdmi usb-c airplay mirror full screen aspect ratio") { AnyView(StrataExternalDisplaySettings()) },
             Entry(id: "playtime", title: "Screen Time", symbol: "hourglass", tint: .indigo, section: "Apps", keywords: "playtime screen time hours played tracking statistics week") { AnyView(StrataScreenTimeView(apps: sharedModel.isHiddenAppUnlocked ? allApps : sharedModel.apps)) },
-            Entry(id: "artwork", title: "Game Artwork", symbol: "photo.stack.fill", tint: .indigo, section: "Interface", keywords: "steamgriddb artwork cover poster background games images api key") { AnyView(StrataArtworkSettings(apps: allApps)) },
+            Entry(id: "artwork", title: "Game Artwork", symbol: "photo.stack.fill", tint: .indigo, section: "Interface", keywords: "steamgriddb artwork cover poster background games images api key") { AnyView(StrataArtworkSettings(apps: visibleApps)) },
             Entry(id: "account", title: "Apple Account & Signing", symbol: "person.crop.circle.badge.checkmark", tint: .blue, section: "System", keywords: "apple id sign in certificate signing app ids devices expiry revoke pairing file anisette server") { AnyView(StrataAppleAccountView()) },
             Entry(id: "update", title: "Update Strata", symbol: "arrow.down.app.fill", tint: .blue, section: "System", keywords: "update upgrade new version ipa install strata") { AnyView(StrataUpdateView()) },
             Entry(id: "homeapps", title: "Home Screen Apps", symbol: "plus.app.fill", tint: .green, section: "Apps", keywords: "install ipa native home screen sideload app sign ios") { AnyView(StrataHomeScreenAppsView()) },
@@ -216,8 +218,9 @@ struct StrataSettingsApp: View {
     }
 
     private var quickTiles: [Entry] { ["jit", "memory", "storage", "refresh", "framegen", "switcher", "addons", "runtime"].compactMap { id in entries.first { $0.id == id } } }
+    private var searchText: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var matches: [Entry] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = searchText
         guard !text.isEmpty else { return entries }
         return entries.filter { $0.title.localizedCaseInsensitiveContains(text) || $0.keywords.localizedCaseInsensitiveContains(text) || $0.section.localizedCaseInsensitiveContains(text) }
     }
@@ -276,7 +279,7 @@ struct StrataSettingsApp: View {
             }
             .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
             Section { link("update") }.strataSettingsGlassRows()
-            if query.isEmpty { mainSections } else {
+            if searchText.isEmpty { mainSections } else {
                 Section {
                     ForEach(matches) { entry in link(entry.id) }
                     if matches.isEmpty { Text("No settings match “\(query)”.").foregroundStyle(.secondary) }
@@ -326,7 +329,7 @@ struct StrataSettingsApp: View {
         .strataSettingsGlassRows()
         Section {
             actionRow("Manage Apps", symbol: "square.stack.3d.up", tint: .blue, id: "settings.manage") { openManagement() }
-            link("addons"); link("forge"); link("homeapps"); link("iphone"); link("extensions"); link("sources"); link("tweaks")
+            link("addons"); link("forge"); link("homeapps"); link("iphone"); link("extensions"); link("sources"); link("tweaks"); link("playtime")
         } header: { StrataSettingsSectionTitle("Apps", symbol: "app.badge") }
         .strataSettingsGlassRows()
         Section {

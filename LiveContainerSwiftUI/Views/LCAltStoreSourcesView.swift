@@ -487,7 +487,7 @@ struct LCSourcesView: View {
     @StateObject private var viewModel = AltStoreSourcesViewModel()
     @State private var errorMessage: String?
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
-    @ObservedObject public var searchContext: SearchContext = SearchContext()
+    @StateObject private var searchContext = SearchContext()
     @State private var expandedSources: Set<URL> = []
     @State private var isManagingSources = false
     
@@ -614,9 +614,9 @@ struct LCSourcesView: View {
         .searchable(text: $searchContext.query, placement: .navigationBarDrawer(displayMode: .always))
 
         .onAppear {
-            if sharedModel.selectedTab == .sources {
-                viewModel.loadSourcesIfNeeded()
-            }
+            // Settings can push this view without selecting the legacy Sources tab.
+            // The model already guards repeated appearances.
+            viewModel.loadSourcesIfNeeded()
             expandedSources = []
             if !isViewAppeared {
                 guard sharedModel.selectedTab == .sources, let link = sharedModel.deepLink else { return }

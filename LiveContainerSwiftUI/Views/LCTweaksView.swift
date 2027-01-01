@@ -75,22 +75,20 @@ struct LCTweakFolderView : View {
                     HStack {
                         Group {
                             if tweakItem.isFolder && !tweakItem.isFramework {
-                                // hidden link so the row navigates without the toggle triggering it
-                                ZStack {
-                                    NavigationLink {
-                                        LCTweakFolderView(baseUrl: tweakItem.fileUrl, isRoot: false)
-                                    } label: {
-                                        EmptyView()
-                                    }
-                                    .opacity(0)
+                                // Keep folder navigation a visible, independent control beside the toggle.
+                                NavigationLink {
+                                    LCTweakFolderView(baseUrl: tweakItem.fileUrl, isRoot: false)
+                                } label: {
                                     HStack {
                                         Label(tweakItem.displayName, systemImage: "folder.fill")
-                                        Spacer()
+                                        Spacer(minLength: 8)
                                         Image(systemName: "chevron.forward")
                                             .font(.footnote.weight(.semibold))
                                             .foregroundColor(.secondary)
-                                    }
+                                            .accessibilityHidden(true)
+                                    }.strataActionTarget()
                                 }
+                                .buttonStyle(.plain)
                             } else if tweakItem.isFramework {
                                 Label(tweakItem.displayName, systemImage: "shippingbox.fill")
                                 Spacer()
@@ -109,6 +107,7 @@ struct LCTweakFolderView : View {
                                 set: { setTweakEnabled(tweakItem: tweakItem, enabled: $0) }
                             ))
                             .labelsHidden()
+                            .accessibilityLabel(Text(tweakItem.displayName + " enabled"))
                         }
                     }
                     .contextMenu {

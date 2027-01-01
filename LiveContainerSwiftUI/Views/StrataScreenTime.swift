@@ -154,11 +154,13 @@ struct StrataUsageCard: View {
                 .pickerStyle(.segmented).accessibilityIdentifier("screentime.span")
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Button { back += 1 } label: { Image(systemName: "chevron.left").frame(width: 36, height: 32) }.disabled(!usage.hasEarlier).accessibilityLabel("Earlier")
+                    Button { back += 1 } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44).contentShape(Rectangle()) }
+                        .disabled(!usage.hasEarlier).accessibilityLabel("Earlier").accessibilityIdentifier("screentime.earlier")
                     Spacer()
                     Text(usage.title).font(.subheadline.weight(.semibold))
                     Spacer()
-                    Button { back -= 1 } label: { Image(systemName: "chevron.right").frame(width: 36, height: 32) }.disabled(back == 0).accessibilityLabel("Later")
+                    Button { back -= 1 } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44).contentShape(Rectangle()) }
+                        .disabled(back == 0).accessibilityLabel("Later").accessibilityIdentifier("screentime.later")
                 }.buttonStyle(.borderless)
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -192,6 +194,16 @@ struct StrataUsageCard: View {
         let next: StrataUsageSpan = span == .year ? .month : .day
         back = StrataUsage.back(to: bar.date, next); span = next
     }
+    private func chartBar(_ bar: StrataUsage.Bar, top: Double, height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            ForEach(bar.parts.reversed(), id: \.key) { part in
+                Rectangle().fill(usage.color(part.key)).frame(height: height * CGFloat(part.seconds / top))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: gap > 2 ? 4 : 2, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .contentShape(Rectangle())
+    }
     private var chart: some View {
         let top = usage.scale
         return HStack(alignment: .top, spacing: 6) {
@@ -205,18 +217,18 @@ struct StrataUsageCard: View {
                         }
                         HStack(alignment: .bottom, spacing: gap) {
                             ForEach(usage.bars) { bar in
-                                VStack(spacing: 0) {
-                                    ForEach(bar.parts.reversed(), id: \.key) { part in
-                                        Rectangle().fill(usage.color(part.key)).frame(height: geometry.size.height * CGFloat(part.seconds / top))
+                                let label = bar.name + ", " + StrataPlaytimeLog.text(bar.total)
+                                if span != .day && !bar.future {
+                                    Button { open(bar) } label: {
+                                        chartBar(bar, top: top, height: geometry.size.height)
                                     }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(label)
+                                } else {
+                                    chartBar(bar, top: top, height: geometry.size.height)
+                                        .accessibilityElement(children: .ignore)
+                                        .accessibilityLabel(label)
                                 }
-                                .clipShape(RoundedRectangle(cornerRadius: gap > 2 ? 4 : 2, style: .continuous))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                                .contentShape(Rectangle())
-                                .onTapGesture { open(bar) }
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(bar.name + ", " + StrataPlaytimeLog.text(bar.total))
-                                .accessibilityAddTraits(span == .day ? [] : .isButton)
                             }
                         }
                     }
