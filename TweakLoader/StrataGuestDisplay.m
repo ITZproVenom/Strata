@@ -94,10 +94,30 @@ static BOOL StrataHookScene(void) {
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
 @end
 
+// These public iOS 27 APIs are absent from the iOS 26 SDK. Resolve them only
+// on a supported runtime and keep the returned registration alive as before.
+@protocol StrataGuestDisplayAccessoryFactory <NSObject>
++ (id)externalNonInteractiveSceneAccessoryWithConfiguration:(UISceneConfiguration *)configuration;
+@end
+@protocol StrataGuestDisplayAccessoryHost <NSObject>
+- (id)registerSceneAccessory:(id)accessory;
+@end
+
+static id StrataRegisterGuestDisplay(UIViewController *controller, UISceneConfiguration *configuration) {
+    if (@available(iOS 27.0, *)) {
+        Class<StrataGuestDisplayAccessoryFactory> factory = (Class<StrataGuestDisplayAccessoryFactory>)NSClassFromString(@"UISceneAccessory");
+        if (![factory respondsToSelector:@selector(externalNonInteractiveSceneAccessoryWithConfiguration:)] ||
+            ![controller respondsToSelector:@selector(registerSceneAccessory:)]) return nil;
+        id accessory = [factory externalNonInteractiveSceneAccessoryWithConfiguration:configuration];
+        return accessory ? [(id<StrataGuestDisplayAccessoryHost>)controller registerSceneAccessory:accessory] : nil;
+    }
+    return nil;
+}
+
 API_AVAILABLE(ios(27.0))
 @interface StrataGuestDisplay : NSObject
 @property(nonatomic) UIWindow *holder, *window;
-@property(nonatomic) UISceneAccessoryRegistration *registration;
+@property(nonatomic, strong) id registration;
 @property(nonatomic) UIView *stage, *portal;
 @property(nonatomic, weak) UIWindow *mirrored;
 @property(nonatomic, weak) UIWindowScene *scene;
@@ -134,7 +154,10 @@ API_AVAILABLE(ios(27.0))
     self.holder.rootViewController = controller; self.holder.hidden = NO;
     UISceneConfiguration *configuration = [UISceneConfiguration new];
     configuration.delegateClass = StrataGuestDisplayScene.class;
-    self.registration = [controller registerSceneAccessory:[UISceneAccessory externalNonInteractiveSceneAccessoryWithConfiguration:configuration]];
+    self.registration = StrataRegisterGuestDisplay(controller, configuration);
+    // Missing selectors or a rejected registration should not leave an orphaned window.
+    // Keep observing activation so a later attempt can succeed.
+    if (!self.registration) { self.holder.hidden = YES; self.holder = nil; }
     // The display was expected but isn't there any more: give the app the iPhone's screen back.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (!self.window) [self forgetSize]; });
 }
