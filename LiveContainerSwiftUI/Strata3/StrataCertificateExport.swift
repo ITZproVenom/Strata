@@ -49,9 +49,11 @@ private struct StrataCertificateExportView: View {
             Section("Protect your backup") {
                 SecureField("New backup password (12+ characters)", text: $password)
                     .textContentType(.newPassword).disableAutocorrection(true).textInputAutocapitalization(.never)
+                    .disabled(operation != nil || showFiles)
                     .accessibilityIdentifier("identity.export.password")
                 SecureField("Confirm backup password", text: $confirmation)
                     .textContentType(.newPassword).disableAutocorrection(true).textInputAutocapitalization(.never)
+                    .disabled(operation != nil || showFiles)
                     .accessibilityIdentifier("identity.export.confirm")
                 if !confirmation.isEmpty && !password.utf8.elementsEqual(confirmation.utf8) {
                     Text("The passwords don’t match.").font(.footnote)

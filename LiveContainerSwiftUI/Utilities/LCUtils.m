@@ -283,23 +283,26 @@
 
 
 + (void)loadStoreFrameworksWithError2:(NSError **)error {
-    // too lazy to use dispatch_once
-    static BOOL loaded = NO;
-    if (loaded) return;
+    // Export may load the module on a utility thread while a refresh is starting.
+    // Failures remain retryable; successful callers share the process-lifetime handle.
+    @synchronized (LCUtils.class) {
+        static BOOL loaded = NO;
+        if (loaded) return;
 
-    void* handle = dlopen("@executable_path/Frameworks/ZSign.dylib", RTLD_GLOBAL);
-    const char* dlerr = dlerror();
-    if (!handle || (uint64_t)handle > 0xf00000000000) {
-        if (dlerr) {
-            *error = [NSError errorWithDomain:NSBundle.mainBundle.bundleIdentifier code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Failed to load ZSign: %s", dlerr]}];
-        } else {
-            *error = [NSError errorWithDomain:NSBundle.mainBundle.bundleIdentifier code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Failed to load ZSign: An unknown error occurred."]}];
+        void* handle = dlopen("@executable_path/Frameworks/ZSign.dylib", RTLD_GLOBAL);
+        const char* dlerr = dlerror();
+        if (!handle || (uint64_t)handle > 0xf00000000000) {
+            if (dlerr) {
+                *error = [NSError errorWithDomain:NSBundle.mainBundle.bundleIdentifier code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Failed to load ZSign: %s", dlerr]}];
+            } else {
+                *error = [NSError errorWithDomain:NSBundle.mainBundle.bundleIdentifier code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Failed to load ZSign: An unknown error occurred."]}];
+            }
+            NSLog(@"[LC] %s", dlerr);
+            return;
         }
-        NSLog(@"[LC] %s", dlerr);
-        return;
+
+        loaded = YES;
     }
-    
-    loaded = YES;
 }
 
 + (NSURL *)storeBundlePath {

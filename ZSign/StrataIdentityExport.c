@@ -12,10 +12,15 @@ int StrataRewrapIdentity(const unsigned char *input, size_t size,
     *output = NULL;
     if (!input || !size || size > 16U*1024U*1024U || !sourcePassword || !newPassword
         || strlen(newPassword) < 12 || strlen(newPassword) > 1024) return 0;
-    // A legacy provider may be needed to READ an older installer's identity.
-    // Output encryption never falls back. Keep other callers' provider references intact.
-    OSSL_PROVIDER *legacy = OSSL_PROVIDER_try_load(NULL, "legacy", 1);
-    OSSL_PROVIDER *standard = OSSL_PROVIDER_load(NULL, "default");
+    // PKCS12_parse has no libctx parameter. Set the default only for THIS
+    // synchronous thread and restore it before return, so loading a legacy
+    // provider for an old backup never modifies the signer's provider set.
+    OSSL_LIB_CTX *local = OSSL_LIB_CTX_new();
+    if (!local) return 0;
+    OSSL_LIB_CTX *previous = OSSL_LIB_CTX_set0_default(local);
+    if (!previous) { OSSL_LIB_CTX_free(local); return 0; }
+    OSSL_PROVIDER *standard = OSSL_PROVIDER_load(local, "default");
+    OSSL_PROVIDER *legacy = OSSL_PROVIDER_try_load(local, "legacy", 1);
     const unsigned char *cursor = input;
     PKCS12 *old = d2i_PKCS12(NULL, &cursor, (long)size), *backup = NULL;
     EVP_PKEY *key = NULL;
@@ -37,8 +42,10 @@ int StrataRewrapIdentity(const unsigned char *input, size_t size,
 cleanup:
     PKCS12_free(backup); sk_X509_pop_free(chain, X509_free); X509_free(cert);
     EVP_PKEY_free(key); PKCS12_free(old);
+    OSSL_LIB_CTX_set0_default(previous);
     if (legacy) OSSL_PROVIDER_unload(legacy);
     if (standard) OSSL_PROVIDER_unload(standard);
+    OSSL_LIB_CTX_free(local);
     ERR_clear_error();
     return length;
 }

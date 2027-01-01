@@ -74,6 +74,7 @@ jobs:
           python3 Tests/refresh-certificate-tests/run.py
           python3 Tests/refresh-ownership-tests/run.py
           python3 Tests/refresh-ui-tests.py
+          python3 Tests/certificate-export/wiring.py
           xcrun swiftc -swift-version 5 -parse-as-library Vendor/StosSign/Sources/StosSign_API/AppleResponse.swift \
             "Vendor/StosSign/Sources/StosSign_Common/Models/Apple API/Account.swift" \
             Tests/apple-response-tests/main.swift -o "$RUNNER_TEMP/apple-response-tests"
@@ -218,6 +219,8 @@ jobs:
           xcrun lipo "$RUNNER_TEMP/packaged-ZSign.dylib" -verify_arch arm64
           xcrun nm -arch arm64 -gU "$RUNNER_TEMP/packaged-ZSign.dylib" > "$RUNNER_TEMP/zsign-exports.txt"
           grep -E '[[:space:]]T[[:space:]]+_StrataCopyVerifiedMachOIdentity$' "$RUNNER_TEMP/zsign-exports.txt"
+          strings "$RUNNER_TEMP/packaged-ZSign.dylib" > "$RUNNER_TEMP/zsign-strings.txt"
+          grep -Fq 'strataExportP12:sourcePassword:password:' "$RUNNER_TEMP/zsign-strings.txt"
           (cd out && shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
           printf 'Source: %s\nXcode: 26.6 (17F113)\niPhoneOS SDK: 26.5\nXcode-26.patch SHA256: c98800c2e2c9b60c94426d85f6786cb9f1a85029edf651e8527ff4954cc1fd54\nCompatibility IPA SHA256: e7408a55a73e4769f48afc48716e1ac7dd85b5e4eb541b8e423b20ab239b53d4\nWorkflow run: %s (attempt %s)\n' \
             "$CANDIDATE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > out/BUILD.txt
