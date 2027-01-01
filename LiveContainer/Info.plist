@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>StrataMarketingVersion</key>
-	<string>5.0.2-local-refresh1</string>
+	<string>5.0.2-local-refresh2</string>
 	<key>StrataRevision</key>
-	<integer>87</integer>
+	<integer>88</integer>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.kdt.livecontainer.bgtask.*</string>

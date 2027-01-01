@@ -18,7 +18,12 @@ static NSError *StrataRefreshError(NSString *message) {
 static BOOL StrataIdeviceFailed(struct IdeviceFfiError *error, NSString *step, NSError **out) {
     if (!error) return NO;
     NSString *message = error->message ? @(error->message) : @"unknown error";
-    if (out) *out = StrataRefreshError([NSString stringWithFormat:@"%@: %@ (%d)", step, message, error->code]);
+    // Separate the static stage and numeric result from the vendor's free-form text.
+    // Callers producing refresh diagnostics never need to log an untrusted message or payload.
+    if (out) *out = [NSError errorWithDomain:@"StrataRefresh" code:1 userInfo:@{
+        NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@: %@ (%d)", step, message, error->code],
+        @"StrataDeviceStage": step, @"StrataDeviceCode": @(error->code)
+    }];
     idevice_error_free(error);
     return YES;
 }

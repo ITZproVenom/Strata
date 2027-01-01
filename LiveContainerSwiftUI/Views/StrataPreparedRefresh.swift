@@ -1,4 +1,22 @@
 import Foundation
+import StosSign_API
+import StosSign_Common
+
+/// Only these public phase names and numeric codes are safe to add to the refresh log/UI.
+enum StrataDeviceRefreshDiagnostic {
+    private static let phases: Set<String> = [
+        "Reading the installed profiles back", "Opening device identity", "Reading device identity",
+        "Opening the app inventory", "Reading installed apps", "Opening the profile service",
+        "Reading installed profiles", "Installing a profile"
+    ]
+    static func suffix(_ error: Error) -> String {
+        let ns = error as NSError
+        guard ns.domain == "StrataRefresh",
+              let stage = ns.userInfo["StrataDeviceStage"] as? String, phases.contains(stage),
+              let code = ns.userInfo["StrataDeviceCode"] as? NSNumber else { return "" }
+        return " Device step: \(stage) (code \(code.intValue))."
+    }
+}
 
 /// Mobile data is the only connection, and iOS doesn't accept the new profiles while it is on.
 struct StrataMobileDataError: LocalizedError {
@@ -79,6 +97,8 @@ extension StrataAppleAccount {
     }
 
     private func verifyHost(_ prepared: StrataPreparedRefresh, tunnel: Tunnel, report: @escaping @MainActor (String, Double) -> Void) async throws {
+        var timings = StrataRefreshLog.Timings()
+        defer { timings.finish("verify-host") }
         try prepared.checkCurrent()
         let proposed = prepared.profiles.compactMap(StrataProfile.init(data:))
         guard proposed.count == prepared.profiles.count, !proposed.isEmpty,
@@ -105,7 +125,10 @@ extension StrataAppleAccount {
             }
         }
         try Task.checkCancellation()
+        timings.mark("local-identity")
+        report("Checking which Strata profiles this iPhone already has…", 0.32)
         let live = try await hostInventory(prepared, tunnel: tunnel)
+        timings.mark("installed-inventory")
         var missing: [StrataProfile] = []
         for profile in proposed {
             guard UUID(uuidString: profile.uuid) != nil, profile.applicationIdentifier.hasPrefix(prepared.teamID + "."),
@@ -133,15 +156,32 @@ extension StrataAppleAccount {
                 try StrataSelfRefresh.installProfiles([profile.data], uuids: [profile.uuid], pairingFile: tunnel.pairing,
                                                       address: tunnel.address, port: tunnel.port) { _, _ in }
             }
-            try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+            do {
+                try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+            } catch {
+                // A transport failure does not prove that the phone rejected the write.
+                // Keep the prepared plan and require a fresh, exact installed-device read on retry.
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                StrataRefreshLog.add("host: iPhone profile submission or first readback did not confirm")
+                throw StrataAddonError("This iPhone didn't confirm Strata profile \(index + 1) of \(missing.count). It may already be installed. The next refresh checks what's on this iPhone before sending a profile again." + StrataDeviceRefreshDiagnostic.suffix(error))
+            }
         }
+        timings.mark("install-and-initial-readback")
         // After the last submitted request reconcile before acting on cancellation. No mutation here.
         if !missing.isEmpty {
-            let readback = try await hostInventory(prepared, tunnel: tunnel)
+            report("Verifying the exact Strata profiles on this iPhone…", 0.78)
+            let readback: (device: String, profiles: [StrataProfile])
+            do { readback = try await hostInventory(prepared, tunnel: tunnel) }
+            catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                StrataRefreshLog.add("host: exact installed profile readback failed")
+                throw StrataAddonError("The iPhone accepted the profile request, but Strata couldn't finish verifying the installed profiles. Refresh is not confirmed." + StrataDeviceRefreshDiagnostic.suffix(error))
+            }
             guard live.device == readback.device, proposed.allSatisfy({ candidate in readback.profiles.contains { $0.data == candidate.data } }) else {
                 throw StrataAddonError("iOS did not return every exact Strata profile; refresh is not confirmed.")
             }
         }
+        timings.mark("final-exact-readback")
     }
 
     /// Gives the prepared profiles to iOS through the VPN. The host and apps are separate
@@ -202,10 +242,21 @@ extension StrataAppleAccount {
             // Discovery/portal may have been unavailable on cellular during the initial preparation.
             // Re-plan only the apps; the verified host never depends on Apple issuing yet another newer profile.
             try Task.checkCancellation()
-            let (session, team) = try await activeSession()
+            report("Strata is verified. Checking the Apple account for the remaining Home Screen apps…", 0.86)
+            // A later failure restoring Apple's session is not a failure of the verified iPhone write.
+            let (session, team): (AppleAPISession, Team)
+            do { (session, team) = try await activeSession() }
+            catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                StrataRefreshLog.add("remaining-apps: Apple session was not restored")
+                throw StrataAddonError("Strata's own profiles are verified. The remaining Home Screen apps couldn't restore the Apple session. " + error.localizedDescription)
+            }
             guard team.identifier == state.teamID else { throw StrataAddonError("Sign in with the team that prepared this refresh.") }
-            guard let listed = try await portal("ios/listAppIds", session: session, team: team)["appIds"] as? [[String: Any]] else {
-                throw StrataAddonError("Apple didn't return the team's app IDs. Strata is refreshed; the remaining apps still need verification.")
+            let listed: [[String: Any]]
+            do { listed = try await registeredAppIDs(session: session, team: team) }
+            catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                throw StrataAddonError("Strata's own profiles are verified. The remaining Home Screen apps couldn't verify Apple's App ID inventory. " + error.localizedDescription)
             }
             let plan = RenewalPlan(session: session, team: team, bundles: [:], profiles: [:], registered: listed)
             let next = await prepareHomeScreenApps(plan: plan, excluding: state.completedApps) { report($0, 0.85) }

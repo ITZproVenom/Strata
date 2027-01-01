@@ -30,25 +30,12 @@ public final class AppleAPI: Sendable {
         
         let response = try await sendRequestWithURL(requestURL: url, additionalParameters: nil, session: session, team: nil)
         
+        try AppleResponseDecoder.validateNoDenial(in: response, operation: .teams)
         guard let array = response["teams"] as? [[String: Any]] else {
-            if let result = response["resultCode"] {
-                let resultCode = (result as? NSNumber)?.intValue ?? 0
-                
-                if resultCode == 0 {
-                    throw AppleAPIError.unknown
-                } else {
-                    let errorDescription = response["userString"] as? String ?? response["resultString"] as? String
-                    let localizedDescription = String(format: "%@ (%@)", errorDescription ?? "", "\(resultCode)")
-                    throw AppleAPIError.customError(code: resultCode, message: localizedDescription)
-                }
-            } else {
-                if let data = response["error"] as? String {
-                    throw AppleAPIError.customError(code: 0, message: data)
-                }
-                throw AppleAPIError.badServerResponse
-            }
+            throw AppleResponseFailure(operation: .teams, reason: .missingFields,
+                                       resultCode: AppleResponseDecoder.resultCode(in: response))
         }
-        
+
         var teams: [Team] = []
         for dictionary in array {
             if let team = Team(account: account, responseDictionary: dictionary) {
@@ -60,6 +47,7 @@ public final class AppleAPI: Sendable {
             throw AppleAPIError.noTeams
         }
         
+        try Task.checkCancellation()
         return teams
     }
     
@@ -205,12 +193,7 @@ public final class AppleAPI: Sendable {
         
         let response = try await sendRequestWithURL(requestURL: url, additionalParameters: nil, session: session, team: team)
         
-        guard let array = response["appIds"] as? [[String: Any]] else {
-            if let data = response["error"] as? String {
-                throw AppleAPIError.customError(code: 0, message: data)
-            }
-            throw AppleAPIError.badServerResponse
-        }
+        let array = try AppleResponseDecoder.appIDInventory(in: response)
         
         let appIDs = array.compactMap { AppID(responseDictionary: $0) }
         
@@ -305,11 +288,10 @@ public final class AppleAPI: Sendable {
         let response = try await sendEditRequest(requestURL: url, body: payload, session: session, json: true, appendClientId: false)
         
         
-        guard let _ = response["data"] as? [String: Any] else {
-            if let data = response["error"] as? String {
-                throw AppleAPIError.customError(code: 0, message: data)
-            }
-            throw AppleAPIError.badServerResponse
+        try AppleResponseDecoder.validateNoDenial(in: response, operation: .capabilities)
+        guard response["data"] is [String: Any] else {
+            throw AppleResponseFailure(operation: .capabilities, reason: .missingFields,
+                                       resultCode: AppleResponseDecoder.resultCode(in: response))
         }
         
         return appID
@@ -571,20 +553,9 @@ public final class AppleAPI: Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
         
-        let (data, _) = try await URLSession.shared.data(for: request)
-        
-        guard !data.isEmpty else {
-            return [:]
-        }
-        
-        guard let responseDictionary = try JSONSerialization.jsonObject(
-            with: data,
-            options: []
-        ) as? [String: Any] else {
-            throw AppleAPIError.badServerResponse
-        }
-        
-        return responseDictionary
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return try AppleResponseDecoder.decode(data, response: response,
+            operation: .classify(originalRequest.url), format: .json, allowsEmptySuccess: true)
     }
     
     public func sendEditRequest(requestURL: URL, body: [String: Any], session: AppleAPISession, json: Bool = false, appendClientId: Bool = true) async throws -> [String : Any] {
@@ -627,21 +598,9 @@ public final class AppleAPI: Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
         
-        let (data, _) = try await self.session.data(for: request)
-        
-        if json {
-            guard let responseDictionary = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
-                throw AppleAPIError.badServerResponse
-            }
-            
-            return responseDictionary
-        } else {
-            guard let responseDictionary = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-                throw AppleAPIError.badServerResponse
-            }
-            
-            return responseDictionary
-        }
+        let (data, response) = try await self.session.data(for: request)
+        return try AppleResponseDecoder.decode(data, response: response,
+            operation: .classify(requestURL), format: json ? .json : .plist)
     }
     
     
@@ -697,13 +656,9 @@ public final class AppleAPI: Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
         
-        let (data, _) = try await self.session.data(for: request)
-        
-        guard let responseDictionary = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-            throw AppleAPIError.badServerResponse
-        }
-        
-        return responseDictionary
+        let (data, response) = try await self.session.data(for: request)
+        return try AppleResponseDecoder.decode(data, response: response,
+            operation: .classify(requestURL), format: .plist)
     }
     
     public func fetchAccount(session: AppleAPISession) async throws -> Account {
@@ -711,19 +666,17 @@ public final class AppleAPI: Sendable {
         
         let response = try await sendRequestWithURL(requestURL: url, additionalParameters: nil, session: session, team: nil)
         
-        guard let dictionary = response["developer"] as? [String: Any] else {
-            if let data = response["error"] as? String {
-                throw AppleAPIError.customError(code: 0, message: data)
-            }
-            throw AppleAPIError.badServerResponse
+        let dictionary = try AppleResponseDecoder.developerDictionary(in: response)
+        try Task.checkCancellation()
+        guard let personID = dictionary["personId"] as? Int,
+              let jsonData = try? jsonSafeData(dictionary),
+              let account = try? JSONDecoder().decode(Account.self, from: jsonData),
+              account.identifier == personID else {
+            try Task.checkCancellation()
+            throw AppleResponseFailure(operation: .account, reason: .invalidFields,
+                                       resultCode: AppleResponseDecoder.resultCode(in: response))
         }
-        
-        let jsonData = try jsonSafeData(dictionary)
-        
-        guard let account = try? JSONDecoder().decode(Account.self, from: jsonData) else {
-            throw AppleAPIError.badServerResponse
-        }
-        
+        try Task.checkCancellation()
         return account
     }
 }

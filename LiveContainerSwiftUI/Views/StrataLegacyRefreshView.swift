@@ -141,6 +141,7 @@ private struct StrataLegacyCandidate: Identifiable {
 struct StrataLegacyRefreshView: View {
     @ObservedObject private var account = StrataAppleAccount.shared
     @ObservedObject private var store = StrataHomeScreenApps.shared
+    @ObservedObject private var refresh = StrataAutoRefresh.shared
     @State private var candidates: [StrataLegacyCandidate] = []
     @State private var selected = Set<String>()
     @State private var scanning = false
@@ -151,6 +152,10 @@ struct StrataLegacyRefreshView: View {
     @State private var compatibilityScanning = false
     @State private var pendingCompatibility: StrataLegacyCandidate?
     @State private var confirmingCompatibility = false
+    private var refreshLocked: Bool {
+        !account.canBeginAccountAction || refresh.isRequestActive
+    }
+    private var actionsLocked: Bool { scanning || compatibilityScanning || refreshLocked }
 
     var body: some View {
         Form {
@@ -158,9 +163,11 @@ struct StrataLegacyRefreshView: View {
                 Text("Find installed apps with a compatible development profile. This only reads the paired iPhone. Nothing is added or refreshed until you choose it.")
                     .font(.footnote)
                 Button { Task { await scan() } } label: {
-                    if scanning { HStack { ProgressView(); Text("Checking this iPhone…") } }
-                    else { Label("Scan for previous apps", systemImage: "arrow.clockwise") }
-                }.disabled(scanning || compatibilityScanning || account.refreshing)
+                    Group {
+                        if scanning { HStack { ProgressView(); Text("Checking this iPhone…") } }
+                        else { Label("Scan for previous apps", systemImage: "arrow.clockwise") }
+                    }.strataActionTarget()
+                }.buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("homeapps.scanPrevious")
             }
             if scanned && !candidates.isEmpty {
                 Section {
@@ -177,11 +184,15 @@ struct StrataLegacyRefreshView: View {
                                 Spacer()
                                 Image(systemName: selected.contains(candidate.id) ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(selected.contains(candidate.id) ? Color.green : Color.secondary)
-                            }
-                        }.buttonStyle(.plain)
+                            }.strataActionTarget()
+                        }.buttonStyle(.plain).disabled(actionsLocked)
+                            .accessibilityIdentifier("homeapps.previousCandidate")
+                            .accessibilityAddTraits(selected.contains(candidate.id) ? .isSelected : [])
                     }
-                    Button("Select all compatible apps") { selected = Set(candidates.map(\.id)) }
-                    Button("Add selected to refresh list") { confirming = true }.disabled(selected.isEmpty)
+                    Button { selected = Set(candidates.map(\.id)) } label: { Text("Select all compatible apps").strataActionTarget() }
+                        .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("homeapps.selectAllPrevious")
+                    Button { confirming = true } label: { Text("Add selected to refresh list").strataActionTarget() }
+                        .buttonStyle(.borderless).disabled(selected.isEmpty || actionsLocked).accessibilityIdentifier("homeapps.addPrevious")
                 } header: { Text("Compatible apps") } footer: {
                     Text("After adding apps, run Refresh Strata now in Apple Account & Signing. Only selected apps are added.")
                 }
@@ -192,9 +203,11 @@ struct StrataLegacyRefreshView: View {
                 Button {
                     Task { await scanCompatibility() }
                 } label: {
-                    if compatibilityScanning { HStack { ProgressView(); Text("Checking profile-only candidates…") } }
-                    else { Label("Scan unverified compatibility candidates", systemImage: "exclamationmark.shield") }
-                }.disabled(scanning || compatibilityScanning || account.refreshing)
+                    Group {
+                        if compatibilityScanning { HStack { ProgressView(); Text("Checking profile-only candidates…") } }
+                        else { Label("Scan unverified compatibility candidates", systemImage: "exclamationmark.shield") }
+                    }.strataActionTarget()
+                }.buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("homeapps.scanCompatibility")
                 ForEach(compatibilityCandidates) { candidate in
                     Button {
                         pendingCompatibility = candidate
@@ -204,8 +217,8 @@ struct StrataLegacyRefreshView: View {
                             Text(candidate.app.name)
                             Text(candidate.id).font(.caption).foregroundStyle(.secondary)
                             Text("Review profile-only compatibility").font(.caption).foregroundStyle(.orange)
-                        }
-                    }.disabled(account.refreshing)
+                        }.strataActionTarget()
+                    }.buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("homeapps.reviewCompatibility")
                 }
             } header: {
                 Text("Optional profile-only compatibility (unverified)")
@@ -215,13 +228,13 @@ struct StrataLegacyRefreshView: View {
         .navigationTitle("Import previous apps")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Add selected apps to refresh?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Add to refresh list") { enroll() }
+            Button("Add to refresh list") { enroll() }.disabled(actionsLocked)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This saves their profiles in Strata's refresh list. It does not reinstall or delete the apps.")
         }
         .alert("Use unverified profile-only refresh?", isPresented: $confirmingCompatibility, presenting: pendingCompatibility) { candidate in
-            Button("I have backups — Add this app") { Task { await enrollCompatibility(candidate) } }
+            Button("I have backups — Add this app") { Task { await enrollCompatibility(candidate) } }.disabled(actionsLocked)
             Button("Cancel", role: .cancel) {}
         } message: { candidate in
             Text("For \(candidate.app.name), the actual signer and extensions aren't independently verified. A matching profile may not keep it working. Strata won't automatically re-sign, reinstall or delete it. Keep its IPA and data backup before opting in. This applies to this app only and refresh will stop if its known installation changes.")
@@ -229,7 +242,7 @@ struct StrataLegacyRefreshView: View {
     }
 
     @MainActor private func scan() async {
-        guard !scanning, !compatibilityScanning else { return }
+        guard !actionsLocked else { return }
         scanning = true; scanned = false; selected = []; candidates = []; message = ""
         defer { scanning = false }
         do {
@@ -264,7 +277,7 @@ struct StrataLegacyRefreshView: View {
     }
 
     @MainActor private func scanCompatibility() async {
-        guard !scanning, !compatibilityScanning else { return }
+        guard !actionsLocked else { return }
         compatibilityScanning = true; compatibilityCandidates = []; message = ""
         defer { compatibilityScanning = false }
         do {
@@ -282,7 +295,7 @@ struct StrataLegacyRefreshView: View {
     }
 
     @MainActor private func enrollCompatibility(_ candidate: StrataLegacyCandidate) async {
-        guard !account.refreshing, !scanning, !compatibilityScanning, canOptIn(candidate.app),
+        guard !actionsLocked, canOptIn(candidate.app),
               compatibilityCandidates.contains(where: { $0.id == candidate.id }) else {
             message = "The candidate or its tracked signing record changed. Scan again before opting in."
             return
@@ -297,7 +310,7 @@ struct StrataLegacyRefreshView: View {
             let fresh = try await StrataLegacyRefreshDiscovery.compatibilityScan(team: team, tunnel: tunnel, only: [candidate.id])
             // Consent applies to the precise installation and profile seen in the
             // confirmation. Do not accept stale results or a different profile.
-            guard fresh.apps.count == 1, let app = fresh.apps.first, canOptIn(app), !account.refreshing,
+            guard fresh.apps.count == 1, let app = fresh.apps.first, canOptIn(app), !refreshLocked,
                   app.id == candidate.id, app.version == candidate.app.version,
                   app.certificate == candidate.app.certificate, app.profile == candidate.app.profile,
                   app.installInstance == candidate.app.installInstance, app.installBuild == candidate.app.installBuild,
@@ -315,6 +328,7 @@ struct StrataLegacyRefreshView: View {
     }
 
     @MainActor private func enroll() {
+        guard !actionsLocked else { message = "Wait for the current operation to finish, then add the selected apps."; return }
         let chosen = candidates.filter { selected.contains($0.id) }
         for candidate in chosen where !store.apps.contains(where: { $0.id == candidate.id }) { store.update(candidate.app) }
         candidates.removeAll { selected.contains($0.id) }

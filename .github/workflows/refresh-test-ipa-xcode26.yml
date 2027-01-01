@@ -24,7 +24,7 @@ jobs:
       github.repository == 'ITZproVenom/Strata' && github.event.repository.visibility == 'public' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/fix/home-screen-refresh' && !github.event.deleted) ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.head.ref == 'perf/refresh-measurement' && github.event.pull_request.base.ref == 'fix/home-screen-refresh'))
+        github.event.pull_request.head.ref == 'fix/refresh-response-and-controls' && github.event.pull_request.base.ref == 'fix/home-screen-refresh'))
     runs-on: macos-26-intel
     timeout-minutes: 45
     outputs:
@@ -35,7 +35,7 @@ jobs:
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      IPA_NAME: Strata-5.0.2-Refresh-Test-Xcode26-unsigned.ipa
+      IPA_NAME: Strata-5.0.2-local-refresh2-r88-Xcode26-unsigned.ipa
     steps:
       - name: Verify pinned hosted toolchain
         env:
@@ -75,6 +75,15 @@ jobs:
             Tests/profile-renewal-tests/main.swift -o "$RUNNER_TEMP/profile-renewal"
           "$RUNNER_TEMP/profile-renewal"
           python3 Tests/refresh-flow-tests/run.py
+          python3 Tests/refresh-host-recovery-tests/run.py
+          python3 Tests/refresh-certificate-tests/run.py
+          python3 Tests/refresh-ownership-tests/run.py
+          python3 Tests/refresh-ui-tests.py
+          xcrun swiftc -swift-version 5 -parse-as-library Vendor/StosSign/Sources/StosSign_API/AppleResponse.swift \
+            "Vendor/StosSign/Sources/StosSign_Common/Models/Apple API/Account.swift" \
+            Tests/apple-response-tests/main.swift -o "$RUNNER_TEMP/apple-response-tests"
+          "$RUNNER_TEMP/apple-response-tests"
+          python3 Tests/apple-response-tests/run-portal.py
           bash Tests/sign-in-code-tests/run.sh
 
       - name: Test synthetic Mach-O signature proof (host only)
@@ -183,7 +192,7 @@ jobs:
               main = bundle(base, "com.kdt.livecontainer")
               require(main.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "Not an iPhoneOS build")
               require(main.get("DTSDKName") == "iphoneos26.5", "Unexpected SDK")
-              require(main.get("StrataMarketingVersion") == source_metadata["StrataMarketingVersion"], "Wrong source version")
+              require(main.get("StrataMarketingVersion") == source_metadata["StrataMarketingVersion"] == "5.0.2-local-refresh2" and main.get("StrataRevision") == 88, "Wrong R88 source version")
               require({"com.strata.refresh", "com.strata.refresh.processing"} <= set(main["BGTaskSchedulerPermittedIdentifiers"]), "Missing refresh task identifiers")
               extroot = base + "PlugIns/"
               actual = {n[len(extroot):].split("/", 1)[0] for n in files if n.startswith(extroot) and n[len(extroot):].split("/", 1)[0].endswith(".appex")}
@@ -223,7 +232,7 @@ jobs:
         with:
           name: Strata-refresh-test-xcode26-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            out/Strata-5.0.2-Refresh-Test-Xcode26-unsigned.ipa
+            out/Strata-5.0.2-local-refresh2-r88-Xcode26-unsigned.ipa
             out/SHA256SUMS.txt
             out/BUILD.txt
           compression-level: 0
@@ -238,7 +247,7 @@ jobs:
     permissions:
       contents: write
     env:
-      IPA_NAME: Strata-5.0.2-Refresh-Test-Xcode26-unsigned.ipa
+      IPA_NAME: Strata-5.0.2-local-refresh2-r88-Xcode26-unsigned.ipa
       TAG: refresh-test-xcode26-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       # An empty or multi-valued artifact ID would allow the download action to

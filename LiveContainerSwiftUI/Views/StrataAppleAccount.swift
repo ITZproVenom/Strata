@@ -98,6 +98,9 @@ enum StrataAnisette {
 
     /// Whether Apple turned the machine away, not the account. Another route may work then.
     static func refusedMachine(_ error: Error) -> Bool {
+        // Developer-service HTTP/schema failure is not evidence the sign-in identity was refused.
+        // Do not repeat full authentication or discard the saved identity to recover this error.
+        if error is AppleResponseFailure { return false }
         let text = "\(error)"
         if ["-20970", "-80044", "-80045", "-80046", "-22410", "-22411", "-29003", "-29004", "-45061", "503"].contains(where: text.contains) { return true }
         // Its error page instead of a reply.
@@ -141,6 +144,7 @@ enum StrataAnisette {
 
     /// Only the error's number or name, for the log: never anything about the account.
     static func code(_ error: Error) -> String {
+        if let failure = error as? AppleResponseFailure { return failure.diagnosticLabel }
         if case let AppleAPIError.customError(code, _) = error { return "\(code)" }
         if error is AppleAPIError { return "\(error)" }
         let other = error as NSError; return "\(other.domain) \(other.code)"
@@ -148,6 +152,7 @@ enum StrataAnisette {
 
     /// Plain-language version of Apple's sign-in errors.
     static func explain(_ error: Error) -> String {
+        if let failure = error as? AppleResponseFailure { return failure.localizedDescription }
         let text = "\(error)"
         if text.contains("incorrectCredentials") || text.contains("-20101") || text.contains("-22406") { return "Apple says the Apple ID or password is wrong." }
         if text.contains("-20209") || text.contains("accountLocked") { return "Apple has locked this Apple ID for security reasons. Unlock it at iforgot.apple.com, then wait before signing in again." }
@@ -199,8 +204,15 @@ enum StrataAnisette {
     private var onOwnRoute = true
     static var staySignedIn: Bool { LCUtils.appGroupUserDefault.object(forKey: "StrataStaySignedIn") as? Bool ?? true }
 
+    /// Account and certificate actions must not compete with the refresh controller or a Shortcut.
+    var canBeginAccountAction: Bool {
+        !busy && !refreshing && !StrataAutoRefresh.shared.isRequestActive && !StrataAutoRefresh.shared.shortcutOpening &&
+            !StrataNativeRefreshBridge.isRunning &&
+            LCUtils.appGroupUserDefault.double(forKey: "StrataShortcutRefreshRunningUntil") < Date().timeIntervalSince1970
+    }
+
     func signIn() {
-        guard !busy else { return }
+        guard canBeginAccountAction else { return }
         guard !appleID.isEmpty, !password.isEmpty else { status = "Enter your Apple ID and password."; return }
         busy = true; status = "Signing in…"
         let email = appleID, secret = password
@@ -220,7 +232,7 @@ enum StrataAnisette {
                     status = "Signed in. Note: Strata is installed with a different team (\(wanted)); use the Apple ID that installed Strata."
                 } else { status = "Signed in." }
                 StrataAutoRefresh.shared.schedule()   // possible from now on
-                await reload()
+                await reloadWithinOperation()
             } catch { status = StrataAnisette.explain(error) }
         }
     }
@@ -304,11 +316,11 @@ enum StrataAnisette {
     }
     /// Shows the saved sign-in's account when the screen opens.
     func restoreSignIn() {
-        guard !signedIn, !busy, StrataSavedSession.load() != nil else { return }
+        guard !signedIn, canBeginAccountAction, StrataSavedSession.load() != nil else { return }
         busy = true; status = "Restoring your sign-in…"
         Task {
             defer { busy = false }
-            do { _ = try await activeSession(); status = ""; await reload() } catch { status = error.localizedDescription }
+            do { _ = try await activeSession(); status = ""; await reloadWithinOperation() } catch { status = error.localizedDescription }
         }
     }
     /// Apple no longer accepts the session. Returns what to tell the user.
@@ -320,7 +332,7 @@ enum StrataAnisette {
     }
     /// For work outside this file that must not overlap a refresh. Keeps going when you leave Strata.
     func exclusively(_ work: () async throws -> String) async throws -> String {
-        guard !refreshing, !busy else { throw StrataAddonError("Strata is still busy with something else. Try again when it's done.") }
+        guard canBeginAccountAction else { throw StrataAddonError("Strata is still busy with something else. Try again when it's done.") }
         refreshing = true; refreshProgress = 0
         let keepAlive = AVAudioPlayerKeepAlive(); keepAlive.start()
         defer { refreshing = false; keepAlive.stop() }
@@ -328,38 +340,80 @@ enum StrataAnisette {
     }
     func progress(_ step: String, _ fraction: Double) { status = step; refreshProgress = fraction }
     func createCertificate() {
-        guard !busy, !refreshing else { return }
+        guard canBeginAccountAction else { return }
         busy = true; status = "Creating a certificate…"
         Task {
             defer { busy = false }
-            do { let message = try await makeCertificate(); await reload(); status = message } catch { status = error.localizedDescription }
+            do { let message = try await makeCertificate(); await reloadWithinOperation(); status = message } catch { status = error.localizedDescription }
         }
     }
-    func signOut() { StrataSavedSession.forget(); StrataPreparedRefresh.forget(); session = nil; team = nil; signedIn = false; certificates = []; appIDs = []; deviceCount = 0; route = ""; status = "Signed out." }
+    func signOut() {
+        guard canBeginAccountAction else { return }
+        StrataSavedSession.forget(); StrataPreparedRefresh.forget(); session = nil; team = nil; signedIn = false; certificates = []; appIDs = []; deviceCount = 0; route = ""; status = "Signed out." }
 
     func reload() async {
-        guard let session, let team else { return }
+        guard canBeginAccountAction else { return }
+        busy = true
+        defer { busy = false }
+        await reloadWithinOperation()
+    }
+    /// Keep the last displayed list if Apple returns an unknown shape; absence is meaningful only
+    /// after every listed row has supplied its certificate identity.
+    private func readCertificateList(_ session: AppleAPISession, team: Team) async throws -> ([[String: Any]], [CertificateRow]) {
+        let response = try await portal("ios/listAllDevelopmentCerts", session: session, team: team)
+        guard let list = response["certificates"] as? [[String: Any]] else {
+            throw StrataAddonError("Apple didn't return a certificate list. The previous list was kept.")
+        }
+        // The inventory is authoritative only if every serial is unambiguous. Do not strip
+        // arbitrary characters from portal input: a malformed target could otherwise appear absent.
+        func canonicalSerial(_ raw: String) -> String? {
+            guard (1...59).contains(raw.utf8.count) else { return nil }
+            let octets = raw.split(separator: ":", omittingEmptySubsequences: false)
+            if octets.count > 1 && (octets.count > 20 || !octets.allSatisfy({ $0.utf8.count == 2 })) { return nil }
+            let compact = octets.joined()
+            guard (1...40).contains(compact.utf8.count),
+                  compact.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else { return nil }
+            let serial = compact.uppercased().drop(while: { $0 == "0" })
+            return serial.isEmpty ? nil : String(serial)
+        }
+        let unreadable = StrataAddonError("Apple returned an invalid or duplicate certificate identity. The previous list was kept.")
+        var seenSerial = Set<String>(), seenID = Set<String>()
+        let rows = try list.map { item -> CertificateRow in
+            let fields = ["serialNumber", "serialNum"].compactMap { item[$0] }
+            guard let raw = fields.first as? String, let serial = canonicalSerial(raw),
+                  fields.allSatisfy({ ($0 as? String).flatMap(canonicalSerial) == serial }),
+                  seenSerial.insert(serial).inserted else { throw unreadable }
+            let id: String
+            if let value = item["certificateId"] {
+                guard let text = value as? String, !text.isEmpty, text == text.trimmingCharacters(in: .whitespacesAndNewlines) else { throw unreadable }
+                id = text
+            } else { id = serial }
+            guard seenID.insert(id).inserted else { throw unreadable }
+            return CertificateRow(id: id, name: item["name"] as? String ?? "Development certificate",
+                                  machine: item["machineName"] as? String ?? "", serial: serial, rawSerial: raw,
+                                  expires: item["expirationDate"] as? Date)
+        }
+        return (list, rows)
+    }
+    private func reloadWithinOperation() async {
         do {
-            // Apple's developer services (the same endpoints every sideloading signer uses).
-            let response = try await AppleAPI.shared.sendRequestWithURL(requestURL: AppleAPI.shared.qhURL.appendingPathComponent("ios/listAllDevelopmentCerts.action"),
-                                                                       additionalParameters: nil, session: session, team: team)
-            let list = response["certificates"] as? [[String: Any]] ?? []
-            certificates = list.compactMap { item in
-                guard let raw = (item["serialNumber"] as? String) ?? (item["serialNum"] as? String) else { return nil }
-                return CertificateRow(id: (item["certificateId"] as? String) ?? raw, name: item["name"] as? String ?? "Development certificate",
-                                      machine: item["machineName"] as? String ?? "", serial: StrataInstallSigning.normalize(raw), rawSerial: raw,
-                                      expires: item["expirationDate"] as? Date)
-            }
+            let (session, team) = try await activeSession()
+            let (list, rows) = try await readCertificateList(session, team: team)
+            certificates = rows
             guestSerial = StrataInstallSigning.guestSigningSerial()
             // No certificate for added apps, or one Apple no longer lists (revoked): use the one Strata came with.
             if !list.isEmpty, !certificates.contains(where: { $0.serial == guestSerial }), adoptInstallerCertificate(list) { status = Self.adopted }
             appIDs = try await AppleAPI.shared.fetchAppIDsForTeam(team: team, session: session)
-            deviceCount = (try? await AppleAPI.shared.fetchDevicesForTeam(team: team, session: session, types: .iPhone).count) ?? 0
+            deviceCount = try await AppleAPI.shared.fetchDevicesForTeam(team: team, session: session, types: .iPhone).count
         } catch { status = error.localizedDescription }
     }
 
     func revoke(_ row: CertificateRow) {
-        guard let session, let team, !busy else { return }
+        guard canBeginAccountAction, let requestedTeam = refreshTeamID,
+              certificates.contains(where: { $0.id == row.id && $0.rawSerial == row.rawSerial }) else { return }
+        guard !StrataInstallSigning.current.certificateSerials.isEmpty else {
+            status = "Strata couldn't identify its own signing certificate. No certificate was revoked."; return
+        }
         guard !StrataInstallSigning.current.certificateSerials.contains(row.serial) else {
             status = "That certificate signs Strata itself. Revoking it would stop Strata from opening, so Strata won't do it."; return
         }
@@ -367,13 +421,24 @@ enum StrataAnisette {
         Task {
             defer { busy = false }
             do {
-                let response = try await AppleAPI.shared.sendRequestWithURL(requestURL: AppleAPI.shared.qhURL.appendingPathComponent("ios/revokeDevelopmentCert.action"),
-                                                                           additionalParameters: ["serialNumber": row.rawSerial], session: session, team: team)
-                if let code = response["resultCode"] as? Int, code != 0 {
-                    throw StrataAddonError((response["userString"] as? String) ?? (response["resultString"] as? String) ?? "Apple refused (\(code)).")
+                let (session, team) = try await activeSession()
+                guard team.identifier == requestedTeam,
+                      !StrataInstallSigning.current.certificateSerials.isEmpty,
+                      !StrataInstallSigning.current.certificateSerials.contains(row.serial) else {
+                    throw StrataAddonError("The team or signing certificate changed. Reload the list and review the certificate again.")
+                }
+                // No automatic repeat of a revocation, even if the reply is malformed.
+                _ = try await portal("ios/revokeDevelopmentCert", ["serialNumber": row.rawSerial], session: session, team: team)
+                let updated: [CertificateRow]
+                do { (_, updated) = try await readCertificateList(session, team: team) }
+                catch {
+                    throw StrataAddonError("Apple accepted the revocation request, but its certificate list couldn't be verified. Reload the list before doing anything else.")
+                }
+                certificates = updated
+                guard !updated.contains(where: { $0.serial == row.serial }) else {
+                    throw StrataAddonError("Apple still lists this certificate. Revocation is not confirmed. Reload the list later.")
                 }
                 status = "Revoked \(row.name) (\(row.machine)). Apps signed only with it stop opening."
-                await reload()
             } catch { status = error.localizedDescription }
         }
     }
@@ -390,7 +455,7 @@ enum StrataAnisette {
     }
     /// The refresh with its progress shown here; used by the account screen, the reminder and Settings → Refresh.
     func runRefresh(interactive: Bool = true) async throws -> String {
-        guard !refreshing else { throw StrataAddonError("A Strata refresh is already running.") }
+        guard !refreshing, !busy else { throw StrataAddonError("A Strata refresh is already running.") }
         refreshing = true; refreshProgress = 0
         // Keeps a refresh you started going when you leave Strata.
         let keepAlive = interactive ? AVAudioPlayerKeepAlive() : nil; keepAlive?.start()
@@ -432,7 +497,7 @@ enum StrataAnisette {
     }
     /// Uses the certificate Strata was installed with. Needs the Apple sign-in.
     func useInstalledCertificate() {
-        guard !busy, !refreshing else { return }
+        guard canBeginAccountAction else { return }
         guard signedIn || StrataSavedSession.load() != nil else {
             status = useSideStoreCertificate() ? Self.adopted : "Sign in with your Apple ID first. Strata then picks up its certificate by itself."; return
         }
@@ -442,7 +507,7 @@ enum StrataAnisette {
             do {
                 let (session, team) = try await activeSession()
                 let list = try await portal("ios/listAllDevelopmentCerts", session: session, team: team)["certificates"] as? [[String: Any]] ?? []
-                if adoptInstallerCertificate(list) || useSideStoreCertificate() { await reload(); status = Self.adopted }
+                if adoptInstallerCertificate(list) || useSideStoreCertificate() { await reloadWithinOperation(); status = Self.adopted }
                 else { status = "The app that installed Strata didn't leave a certificate that is still valid. Tap Create a certificate, then Refresh Strata now." }
             } catch { status = error.localizedDescription }
         }
@@ -469,8 +534,18 @@ enum StrataAnisette {
 
 // MARK: - Signing in (the account screen and the welcome screens use the same one)
 
+extension View {
+    /// A standard Button label, with an accessible full-row tap target.
+    /// Keep Button semantics rather than competing gestures on SwiftUI Forms.
+    func strataActionTarget() -> some View {
+        frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+}
+
 struct StrataSignInSection: View {
     @ObservedObject private var account = StrataAppleAccount.shared
+    @ObservedObject private var refresh = StrataAutoRefresh.shared
     @AppStorage("StrataStaySignedIn", store: LCUtils.appGroupUserDefault) private var staySignedIn = true
     var body: some View {
         Section {
@@ -478,10 +553,17 @@ struct StrataSignInSection: View {
                 .accessibilityIdentifier("account.appleID")
             SecureField("Password", text: $account.password).textContentType(.password).submitLabel(.go).onSubmit { account.signIn() }
                 .accessibilityIdentifier("account.password")
-            Toggle("Stay signed in for refreshes", isOn: $staySignedIn).onChange(of: staySignedIn) { on in if !on { StrataSavedSession.forget() } }
-            Button { account.signIn() } label: { HStack { Text("Sign In"); if account.busy { Spacer(); ProgressView() } } }
-                .disabled(account.busy || account.appleID.isEmpty || account.password.isEmpty).accessibilityIdentifier("account.signIn")
-            NavigationLink { StrataAnisetteSettingsView() } label: { Label("Sign-in data (anisette)", systemImage: "desktopcomputer") }.accessibilityIdentifier("account.anisette")
+            Toggle("Stay signed in for refreshes", isOn: $staySignedIn)
+                .disabled(!account.canBeginAccountAction || refresh.isRequestActive)
+                .accessibilityIdentifier("account.staySignedIn")
+                .onChange(of: staySignedIn) { on in if !on { StrataSavedSession.forget() } }
+            Button { account.signIn() } label: {
+                HStack { Text("Sign In"); if account.busy { Spacer(); ProgressView() } }.strataActionTarget()
+            }
+                .buttonStyle(.borderless)
+                .disabled(!account.canBeginAccountAction || refresh.isRequestActive || account.appleID.isEmpty || account.password.isEmpty).accessibilityIdentifier("account.signIn")
+            NavigationLink { StrataAnisetteSettingsView() } label: { Label("Sign-in data (anisette)", systemImage: "desktopcomputer").strataActionTarget() }
+                .disabled(refresh.isRequestActive || account.refreshing).accessibilityIdentifier("account.anisette")
         } header: { Text("Apple Account") } footer: {
             Text("Use the Apple ID Strata was installed with. Your password goes only to Apple and isn't stored. Staying signed in keeps Apple's session token in this iPhone's Keychain, which automatic refresh needs.")
         }
@@ -510,9 +592,21 @@ private struct StrataVerificationCode: ViewModifier {
 
 struct StrataAppleAccountView: View {
     @ObservedObject private var account = StrataAppleAccount.shared
+    @ObservedObject private var refresh = StrataAutoRefresh.shared
     @State private var confirmRevoke: StrataAppleAccount.CertificateRow?
     private var expiration: Date? { StrataRefreshExpiry.installedExpiry() }
     private let install = StrataInstallSigning.current
+    private var actionsLocked: Bool {
+        !account.canBeginAccountAction || refresh.isRequestActive
+    }
+    private var refreshTitle: String {
+        if refresh.stopping { return "Stopping…" }
+        if refresh.connecting { return "Connecting…" }
+        if refresh.shortcutOpening { return "Opening Shortcuts…" }
+        if refresh.externalShortcutActive { return "Shortcut refresh active…" }
+        if refresh.busy { return "Refreshing…" }
+        return "Refresh Strata now"
+    }
 
     var body: some View {
         Form {
@@ -527,8 +621,8 @@ struct StrataAppleAccountView: View {
                 row("Extra memory", install.increasedMemory ? "Included" : "Not in this signature")
                 Label(account.guestSerial == nil ? "No certificate for signing added apps. Sign in below and Strata picks it up." : "Signing added apps: ready", systemImage: account.guestSerial == nil ? "circle.dashed" : "checkmark.circle.fill")
                     .foregroundStyle(account.guestSerial == nil ? Color.secondary : Color.green)
-                Button { account.useInstalledCertificate() } label: { Label("Use the certificate Strata is installed with", systemImage: "key.fill") }
-                    .accessibilityIdentifier("account.useInstalled")
+                Button { account.useInstalledCertificate() } label: { Label("Use the certificate Strata is installed with", systemImage: "key.fill").strataActionTarget() }
+                    .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("account.useInstalled")
             }
             if !account.signedIn {
                 StrataSignInSection()
@@ -537,10 +631,13 @@ struct StrataAppleAccountView: View {
                     row("Team", account.teamName)
                     row("App IDs", "\(account.appIDs.count) registered")
                     row("Devices", "\(account.deviceCount)")
-                    NavigationLink { StrataAnisetteSettingsView() } label: { row("Sign-in data from", account.route.isEmpty ? "" : StrataAnisette.name(account.route)) }
+                    NavigationLink { StrataAnisetteSettingsView() } label: { row("Sign-in data from", account.route.isEmpty ? "" : StrataAnisette.name(account.route)).strataActionTarget() }
+                        .disabled(actionsLocked)
                         .accessibilityIdentifier("account.anisette")
-                    Button("Reload") { Task { await account.reload() } }
-                    Button("Sign Out", role: .destructive) { account.signOut() }
+                    Button { Task { await account.reload() } } label: { Text("Reload").strataActionTarget() }
+                        .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("account.reload")
+                    Button(role: .destructive) { account.signOut() } label: { Text("Sign Out").strataActionTarget() }
+                        .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("account.signOut")
                 } header: { Text("Apple Account") } footer: {
                     if account.route != StrataOnDeviceAnisette.route, StrataAnisette.onDevice { Text("This sign-in still depends on a server. Sign out and in again to use data made on this iPhone.") }
                 }
@@ -555,18 +652,21 @@ struct StrataAppleAccountView: View {
                             Text(cert.name).font(.caption).foregroundStyle(.secondary)
                             if let expires = cert.expires { Text("Expires " + expires.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary) }
                             if !install.certificateSerials.contains(cert.serial) {
-                                Button("Review revocation…") { confirmRevoke = cert }
-                                    .font(.footnote).disabled(account.busy || account.refreshing)
+                                Button { confirmRevoke = cert } label: {
+                                    Text("Review revocation…").font(.footnote).strataActionTarget()
+                                }
+                                .buttonStyle(.borderless).disabled(actionsLocked)
+                                .accessibilityIdentifier("account.reviewRevocation")
                             }
                         }
                         .swipeActions(allowsFullSwipe: false) {
-                            if !install.certificateSerials.contains(cert.serial) {
+                            if !actionsLocked && !install.certificateSerials.contains(cert.serial) {
                                 Button("Revoke", role: .destructive) { confirmRevoke = cert }
                             }
                         }
                     }
-                    Button { account.createCertificate() } label: { Label("Create a certificate", systemImage: "plus.circle") }
-                        .disabled(account.busy || account.refreshing)
+                    Button { account.createCertificate() } label: { Label("Create a certificate", systemImage: "plus.circle").strataActionTarget() }
+                        .buttonStyle(.borderless).disabled(actionsLocked)
                         .accessibilityIdentifier("account.createCertificate")
                 } header: { Text("Development certificates") } footer: {
                     Text("Tap Review revocation or swipe to review a certificate you no longer use (free accounts have a small limit). The one marked Strata signs Strata itself and can't be revoked here. You only need to create one if a refresh asks for it, or to sign added apps when no certificate is ready.")
@@ -583,29 +683,38 @@ struct StrataAppleAccountView: View {
             }
             Group {
                 Section {
+                    if refresh.connecting || refresh.shortcutOpening { ProgressView() }
                     if account.refreshing {
                         ProgressView(value: account.refreshProgress)
-                    } else {
-                        Button { account.refreshStrata() } label: { Label("Refresh Strata now", systemImage: "arrow.triangle.2.circlepath") }
-                            .disabled(!account.signedIn || account.busy)
-                            .accessibilityIdentifier("account.refresh")
-                        if !account.signedIn { Text("Sign in above first.").font(.footnote).foregroundStyle(.secondary) }
+                        Text(account.status).font(.footnote).foregroundStyle(.secondary)
                     }
+                    Button { account.refreshStrata() } label: { Label(refreshTitle, systemImage: "arrow.triangle.2.circlepath").strataActionTarget() }
+                        .buttonStyle(.borderless).disabled(!account.signedIn || actionsLocked)
+                        .accessibilityIdentifier("account.refresh")
+                    Text(refresh.status).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                        .accessibilityIdentifier("account.refreshStatus")
+                    if refresh.isRequestActive && !refresh.stopping {
+                        Button(role: .cancel) { refresh.cancel(message: "Cancellation requested.") } label: { Text("Cancel refresh").strataActionTarget() }
+                            .buttonStyle(.borderless).accessibilityIdentifier("account.cancelRefresh")
+                    }
+                    if !account.signedIn { Text("Sign in above first.").font(.footnote).foregroundStyle(.secondary) }
                 } header: { Text("Refresh") } footer: {
                     Text("Gets new 7-day profiles from Apple and installs them through \(StrataVPN.name), so connect it first. It takes seconds and keeps all your apps and data. If the certificate changed, Strata signs itself again instead and closes when iOS replaces it; open it again.")
                 }
             }
             if account.busy { Section { ProgressView() } }
-            if !account.status.isEmpty { Section { Text(account.status).font(.footnote).textSelection(.enabled) } }
+            if !account.refreshing && !account.status.isEmpty { Section { Text(account.status).font(.footnote).textSelection(.enabled) } }
             Section {
-                NavigationLink { StrataPairingView() } label: { Label("Pairing file", systemImage: "link.badge.plus") }
+                NavigationLink { StrataPairingView() } label: { Label("Pairing file", systemImage: "link.badge.plus").strataActionTarget() }
+                    .disabled(actionsLocked).accessibilityIdentifier("account.pairing")
             } footer: { Text("Strata makes its own pairing file on this iPhone (iOS 27 and later) for built-in JIT.") }
         }
         .navigationTitle("Apple Account & Signing").navigationBarTitleDisplayMode(.inline)
         .onAppear { account.restoreSignIn() }
         .strataVerificationCode()
         .confirmationDialog("Revoke this certificate?", isPresented: Binding(get: { confirmRevoke != nil }, set: { if !$0 { confirmRevoke = nil } }), titleVisibility: .visible) {
-            Button("Revoke", role: .destructive) { if let cert = confirmRevoke { account.revoke(cert) }; confirmRevoke = nil }
+            Button("Revoke", role: .destructive) { if !actionsLocked, let cert = confirmRevoke { account.revoke(cert) }; confirmRevoke = nil }
+                .disabled(actionsLocked)
             Button("Cancel", role: .cancel) { confirmRevoke = nil }
         } message: { Text("Apps signed only with \(confirmRevoke?.machine ?? "it") stop opening until they're signed again. This can't be undone.") }
     }
