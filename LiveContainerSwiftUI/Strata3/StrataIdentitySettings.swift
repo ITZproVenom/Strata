@@ -16,6 +16,7 @@ struct StrataIdentitySettings: View {
     @State private var secured = false
     var body: some View {
         Form {
+            Group {
             Section("LocalSigner · Signing identity") {
                 Text("One local signing identity for Strata's existing signer and future engine adapters. Certificates do not extend provisioning expiration or grant new permissions.").font(.footnote)
                 if !fingerprint.isEmpty {
@@ -37,7 +38,8 @@ struct StrataIdentitySettings: View {
                 Text("Strata renews its profiles itself under Settings → Refresh. A signing identity alone can't renew an expired profile.").font(.footnote)
             }
             if !status.isEmpty { Section { Text(status).accessibilityIdentifier("identity.status") } }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("Signing Identity").navigationBarTitleDisplayMode(.inline)
         .onAppear { refresh() }
         .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in

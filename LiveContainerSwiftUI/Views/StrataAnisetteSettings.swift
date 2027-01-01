@@ -88,6 +88,7 @@ struct StrataAnisetteSettingsView: View {
     @State private var renew = StrataAnisetteIdentity.renew
     var body: some View {
         Form {
+            Group {
             Section {
                 Picker("Source", selection: $source) {
                     Text("Automatic").tag(StrataAnisette.Source.automatic)
@@ -100,7 +101,8 @@ struct StrataAnisetteSettingsView: View {
             }
             if source != .iPhone { servers }
             if source != .server { identity }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .alert("Sign-in Data", isPresented: Binding(get: { !note.isEmpty }, set: { if !$0 { note = "" } })) { Button("OK") {} } message: { Text(note) }
         .navigationTitle("Sign-in Data").navigationBarTitleDisplayMode(.inline)
         .onAppear { if !StrataAnisette.fallbacks.contains(server) { custom = server } }

@@ -5,6 +5,7 @@ struct StrataAboutView: View {
     private let repository = URL(string: "https://github.com/huzaifahshahid71-ops/Strata")!
     var body: some View {
         List {
+            Group {
             Section {
                 VStack(spacing: 10) {
                     if let icon = UIImage(contentsOfFile: Bundle.main.bundleURL.appendingPathComponent("AppIcon60x60@2x.png").path) {
@@ -31,7 +32,8 @@ struct StrataAboutView: View {
                 Link("StosSign", destination: URL(string: "https://github.com/stossy11/StosSign")!)
                 Link("Licenses & third-party notices", destination: repository.appendingPathComponent("blob/main/THIRD_PARTY_NOTICES.md"))
             }
-        }.navigationTitle("About Strata").navigationBarTitleDisplayMode(.inline)
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle("About Strata").navigationBarTitleDisplayMode(.inline)
     }
 }
 

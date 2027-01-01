@@ -46,6 +46,7 @@ struct StrataScreenTimeView: View {
         let keys = StrataUsageNames.keys(playtime.log, apps)
         let usage = StrataUsage(log: playtime.log, keys: keys, span: span, back: back)
         List {
+            Group {
             StrataUsageCard(usage: usage, span: $span, back: $back)
             Section {
                 ForEach(usage.apps, id: \.key) { item in NavigationLink { StrataAppUsageView(key: item.key, app: known[item.key], span: span, back: back) } label: { row(known[item.key], item, usage) } }
@@ -62,7 +63,8 @@ struct StrataScreenTimeView: View {
                 Text("Counted only while an app is open in front, and kept only on this device. Apps opened before this was added aren't included.")
             }
             if !playtime.log.totals.isEmpty { Section { Button("Delete All Screen Time", role: .destructive) { confirming = true } } }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("Screen Time").navigationBarTitleDisplayMode(.inline)
         .onAppear { playtime.reload(); StrataUsageNames.remember() }
         .alert("Delete all screen time?", isPresented: $confirming) {
@@ -104,6 +106,7 @@ struct StrataAppUsageView: View {
         let log = playtime.log
         let usage = StrataUsage(log: log, keys: [key], span: span, back: back)
         List {
+            Group {
             Section {
                 HStack(spacing: 14) {
                     StrataUsageIcon(app: app, size: 56)
@@ -127,7 +130,8 @@ struct StrataAppUsageView: View {
             }
             Section { NavigationLink { StrataUsageHistory(keys: [key]) } label: { Label("History", systemImage: "calendar") } }
             Section { Button("Delete This App's Screen Time", role: .destructive) { confirming = true } }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle(StrataUsageNames.name(key)).navigationBarTitleDisplayMode(.inline)
         .alert("Delete this app's screen time?", isPresented: $confirming) {
             Button("Delete", role: .destructive) { playtime.forget(key) }
@@ -239,6 +243,7 @@ struct StrataUsageHistory: View {
     @State private var months: [(id: String, title: String, total: Double, days: [(name: String, date: Date, seconds: Double)])] = []
     var body: some View {
         List {
+            Group {
             ForEach(months, id: \.id) { month in
                 let most = month.days.map { $0.seconds }.max() ?? 1
                 Section {
@@ -254,7 +259,8 @@ struct StrataUsageHistory: View {
                 } header: { HStack { Text(month.title); Spacer(); Text(StrataPlaytimeLog.text(month.total)) } }
             }
             if months.isEmpty { Text("Nothing yet.").foregroundStyle(.secondary) }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("History").navigationBarTitleDisplayMode(.inline)
         .onAppear { load() }.onChange(of: playtime.log) { _ in load() }
     }
@@ -282,6 +288,7 @@ struct StrataUsageDay: View {
         let shown = back ?? StrataUsage.back(to: date, .day)
         let usage = StrataUsage(log: playtime.log, keys: keys, span: span, back: shown)
         List {
+            Group {
             StrataUsageCard(usage: usage, span: $span, back: Binding(get: { shown }, set: { back = $0 }))
             Section("Apps") {
                 ForEach(usage.apps, id: \.key) { item in
@@ -294,6 +301,7 @@ struct StrataUsageDay: View {
                 }
                 if usage.apps.isEmpty { Text("Nothing was used in this time.").foregroundStyle(.secondary) }
             }
-        }.navigationTitle("Screen Time").navigationBarTitleDisplayMode(.inline)
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle("Screen Time").navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -12,6 +12,7 @@ struct LiveBoardJITSetup: View {
     var body: some View {
         NavigationView {
             Form {
+                Group {
                 Section("JIT method") {
                     Picker("Enable JIT using", selection: $provider) {
                         ForEach(JITEnablerType.allCases) { Text($0.displayName).tag($0.rawValue) }
@@ -64,7 +65,8 @@ struct LiveBoardJITSetup: View {
                 if provider != JITEnablerType.BuiltIn.rawValue && !session.message.isEmpty { Section { Text(session.message) } }
                 Section { NavigationLink("Memory and signing permissions") { StrataMemorySettings() } }
                 Section { NavigationLink("JIT-less setup and diagnostics") { LCJITLessDiagnoseView() } }
-            }.navigationTitle("JIT setup")
+                }.strataSettingsGlassRows()
+            }.strataSettingsGlassPage().navigationTitle("JIT setup")
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
                 .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
                     do {

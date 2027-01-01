@@ -12,6 +12,7 @@ struct StrataExtensionsView: View {
     }
     var body: some View {
         List {
+            Group {
             Section("Strata integration") {
                 Label("Share and import files into Strata", systemImage: "square.and.arrow.down")
                 Text("Use Share → Strata from Files or Safari for supported imports. Keep Strata's extensions when signing the update.").font(.footnote)
@@ -24,7 +25,8 @@ struct StrataExtensionsView: View {
                 }
                 if !loading && rows.isEmpty { Text("No embedded extensions found in the visible, unlocked apps.").foregroundStyle(.secondary) }
             }
-        }.navigationTitle("App Extensions")
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle("App Extensions")
         .task {
             let inputs = apps.filter { !$0.uiIsLocked && !$0.uiIsHidden && !($0.appInfo is BuiltInSideStoreAppInfo) }.compactMap { app -> (String, String)? in
                 guard let path = app.appInfo.bundlePath() else { return nil }; return (app.displayName, path)

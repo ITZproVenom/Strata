@@ -84,6 +84,7 @@ struct LCSettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                Group {
                 Section("Strata") {
                     StrataCreditsButton(location: "settings.about")
                     NavigationLink("App Extensions") { StrataExtensionsView(apps: sharedModel.apps) }
@@ -390,7 +391,8 @@ struct LCSettingsView: View {
                         Text("lc.settings.injectLCItselfDesc".loc)
                     }
                 }
-            }
+                }.strataSettingsGlassRows()
+            }.strataSettingsGlassPage()
             .navigationBarTitle("lc.tabView.settings".loc)
             .alert("lc.common.error".loc, isPresented: $errorShow){
             } message: {

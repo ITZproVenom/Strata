@@ -650,6 +650,7 @@ struct StrataUpdateView: View {
     }
     var body: some View {
         Form {
+            Group {
             Section { HStack { Text("Installed"); Spacer(); Text(StrataVersion.display).foregroundStyle(.secondary) } }
             StrataInstallRequirements()
             Section {
@@ -667,7 +668,8 @@ struct StrataUpdateView: View {
                 Text("Strata signs the package with your Apple account and installs it over itself, so no computer is needed. Connect \(StrataVPN.name) first. Your apps, data and settings stay. At the end Strata goes to the Home Screen, because iOS can't replace it while it is open; wait about 30 seconds, then open it again. Packages in Strata's own folder in Files are listed here.")
             }
             if !(message.isEmpty && result.isEmpty), !account.refreshing { Section { Text(message.isEmpty ? result : message).font(.footnote).textSelection(.enabled).accessibilityIdentifier("update.status") } header: { Text(message.isEmpty ? "Last update" : "Status") } }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .disabled(actionsLocked)
         .navigationTitle("Update Strata").navigationBarTitleDisplayMode(.inline)
         .task { await search() }
@@ -717,6 +719,7 @@ struct StrataHomeScreenAppsView: View {
     }
     var body: some View {
         Form {
+            Group {
             StrataInstallRequirements()
             Section {
                 if reading { HStack(spacing: 10) { ProgressView(); Text("Checking the app…").foregroundStyle(.secondary) } }
@@ -770,7 +773,8 @@ struct StrataHomeScreenAppsView: View {
                     Text("Only apps on this list are refreshed. Tap Remove from refresh list or swipe to remove an app without uninstalling it or deleting its data.")
                 }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .disabled(actionsLocked)
         .confirmationDialog("\(package?.name ?? "This app") may not work", isPresented: $confirming, titleVisibility: .visible) {
             Button("Install Anyway") { if let package { install(package) } }.disabled(actionsLocked || reading || !refresh.nativeReady)

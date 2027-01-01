@@ -9,6 +9,7 @@ struct LCStorageManagementView: View {
 
     var body: some View {
         Form {
+            Group {
             LCStorageSummarySection(
                 breakdown: model.breakdown,
                 isCalculating: model.isCalculating,
@@ -24,7 +25,8 @@ struct LCStorageManagementView: View {
             if model.skippedEntries > 0 { Section { Text("Some files changed or could not be read during the scan. Totals may exclude them; tap Recalculate to retry.").font(.caption).foregroundStyle(.secondary) } }
             if let date = model.lastCalculated { Section { Text("Last calculated: " + date.formatted()).font(.caption).foregroundStyle(.secondary) } }
             LCInstalledAppsSection(breakdown: model.breakdown)
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("lc.settings.storageManagement".loc)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("Recalculate") { Task { await model.refresh(apps: sharedModel.apps, hiddenApps: sharedModel.hiddenApps, force: true) } }.disabled(model.isCalculating) } }

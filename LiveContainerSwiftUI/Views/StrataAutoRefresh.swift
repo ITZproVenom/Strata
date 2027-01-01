@@ -755,6 +755,7 @@ struct StrataAutoRefreshSettings: View {
     }
     var body: some View {
         Form {
+            Group {
             Section {
                 if let date = refresh.installedExpiry { value("Strata works until", date) }
                 if enabled { value("Next automatic refresh", max(refresh.nextDue, .now)) }
@@ -793,7 +794,8 @@ struct StrataAutoRefreshSettings: View {
             } header: { Text("Options") } footer: {
                 Text("A refresh uses little data. " + (StrataVPN.usesWireGuard ? "On mobile data Strata gets the new signature ready and gives it to iOS on the next Wi-Fi." : "iOS usually accepts the new signature only while mobile data is off for a few seconds: the automation does that by itself, otherwise Strata asks you or finishes on the next Wi-Fi.") + "\n\nReminders come 2 days, 1 day and 3 hours before Strata expires, and only if refreshing didn't work by then.")
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("Refresh").navigationBarTitleDisplayMode(.inline)
         .onAppear { refresh.reloadStatus() }
         .sheet(isPresented: $setup) { StrataVPNAutomationGuide {

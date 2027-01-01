@@ -135,6 +135,7 @@ struct StrataMemorySettings: View {
     }
     var body: some View {
         Form {
+            Group {
             Section {
                 NavigationLink { StrataRAMTestView() } label: { Label("Test max RAM", systemImage: "gauge.with.dots.needle.67percent") }
             } footer: { Text("Measures how much memory an app can really use here, with and without the memory helper.") }
@@ -204,7 +205,8 @@ struct StrataMemorySettings: View {
             } header: { Text("Enable extra memory") } footer: {
                 Text("Use the Apple ID Strata was installed with. Credentials stay in memory for this session. After applying, install Strata again with iloader and Keep All Extensions. iOS decides the memory available on your device.")
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("Memory").navigationBarTitleDisplayMode(.inline)
         .onAppear { snapshot = LCUtils.strataMemoryStatus() as? [String: Any] ?? [:] }
         .onDisappear { capability.signOut() }

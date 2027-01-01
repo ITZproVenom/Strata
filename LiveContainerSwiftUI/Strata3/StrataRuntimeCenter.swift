@@ -11,6 +11,7 @@ struct StrataRuntimeCenter: View {
     private var guests: [LCAppModel] { apps.filter { !($0.appInfo is BuiltInSideStoreAppInfo) && (!($0.uiIsHidden) || sharedModel.isHiddenAppUnlocked) }.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending } }
     var body: some View {
         List {
+            Group {
             Section {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Strata " + StrataVersion.display).font(.largeTitle.bold())
@@ -25,10 +26,12 @@ struct StrataRuntimeCenter: View {
                 } else { Text("LiveExec32 · prepared on first 32-bit launch").foregroundStyle(.secondary) }
                 NavigationLink("HostJIT-InProcess · Experimental") {
                     Form {
+                        Group {
                         Section { Text("An opt-in cold-start host attachment is included in Strata 3.0. The supplied IPA's unknown binaries were not merged. Enable the experiment per guest below, prepare the device in JIT setup, then use Launch with JIT.")
                             Text("The comparison screenshot reports different host and extension memory budgets. It does not demonstrate in-process JIT. JIT permission is process-specific; attaching to a helper does not grant it to the host.") }
                         Section("Current fallback") { Text("The existing guest-extension path remains the default and is always used for Multitask. Experimental host startup waits at most 12 seconds for debugger attachment, then returns to the launcher on failure. EspressoU/Pong has verified in-process recompiler operation with a reported 6 GiB budget on the test iPhone 15 Pro. Other guests and devices still require testing.") }
-                    }.navigationTitle("HostJIT")
+                        }.strataSettingsGlassRows()
+                    }.strataSettingsGlassPage().navigationTitle("HostJIT")
                 }
             }
             Section("Management") {
@@ -43,7 +46,8 @@ struct StrataRuntimeCenter: View {
                 }
                 if guests.isEmpty { Text("Installed guest apps will appear here.").foregroundStyle(.secondary) }
             }
-        }.navigationTitle("Runtime Manager").navigationBarTitleDisplayMode(.inline)
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle("Runtime Manager").navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -78,6 +82,7 @@ struct StrataGuestDetail: View {
     }
     private var content: some View {
         List {
+            Group {
             Section("Guest") {
                 LabeledContent("Identifier", value: app.bundleIdentifier)
                 LabeledContent("Version", value: app.appInfo.version() ?? "Unknown")
@@ -96,7 +101,8 @@ struct StrataGuestDetail: View {
                 if app.uiContainers.isEmpty { Text("Launch this app once to create its data container.").foregroundStyle(.secondary) }
                 Text("Backups contain this guest's selected data container. App-group data and Keychain are separate and are not included.").font(.caption).foregroundStyle(.secondary)
             }
-        }.navigationTitle(app.displayName).navigationBarTitleDisplayMode(.inline)
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle(app.displayName).navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -118,6 +124,7 @@ struct StrataContainerManager: View {
     private var inUse: Bool { app.isAppRunning || MultitaskManager.isUsing(container: container.folderName) || LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) != nil }
     var body: some View {
         List {
+            Group {
             if busy { ProgressView("Working…") }
             if !status.isEmpty { Text(status).font(.footnote).accessibilityIdentifier("backup.status") }
             Section("Files") {
@@ -136,7 +143,8 @@ struct StrataContainerManager: View {
                     }
                 }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle(container.name).navigationBarTitleDisplayMode(.inline)
         .onAppear { reload() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
@@ -196,6 +204,7 @@ struct StrataGuestFiles: View {
     @State private var busy = false
     var body: some View {
         List {
+            Group {
             ForEach(entries, id: \.self) { url in
                 let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
                 if values?.isSymbolicLink == true { Label(url.lastPathComponent + " · link", systemImage: "link").foregroundStyle(.secondary) }
@@ -209,7 +218,8 @@ struct StrataGuestFiles: View {
             }
             if !status.isEmpty { Text(status).font(.footnote) }
             if busy { ProgressView() }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle(directory == root ? "Guest files" : directory.lastPathComponent).navigationBarTitleDisplayMode(.inline)
         .toolbar { Button("Import file") { importing = true }.disabled(busy) }
         .onAppear { reload() }
@@ -248,7 +258,7 @@ private struct StrataGuestFilePreview: View {
     @State private var text = "Loading…"
     @State private var valid = false
     var body: some View {
-        ScrollView { Text(text).font(.system(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).padding().textSelection(.enabled) }
+        ScrollView { Text(text).font(.system(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).padding().textSelection(.enabled) }.strataSettingsGlassPage()
             .navigationTitle(file.lastPathComponent).navigationBarTitleDisplayMode(.inline)
             .toolbar { if valid { ShareLink("Export", item: file) } }
             .task {
@@ -271,13 +281,15 @@ struct StrataDiagnosticsView: View {
     @State private var message = ""
     var body: some View {
         Form {
+            Group {
             Section {
                 Text("Exports current host memory, the latest saved guest memory/Metal sample and guest identifiers. Pairing files, signing identities, Apple credentials, arbitrary guest files and raw JIT logs are excluded.").font(.footnote)
                 Button("Create diagnostic report") { create() }
                 if let report { ShareLink("Export diagnostic report", item: report) }
                 if !message.isEmpty { Text(message).font(.caption) }
             }
-        }.navigationTitle("Runtime Diagnostics").navigationBarTitleDisplayMode(.inline)
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle("Runtime Diagnostics").navigationBarTitleDisplayMode(.inline)
     }
     private func create() {
         let raw = LCUtils.strataMemoryStatus() as? [String: Any] ?? [:]

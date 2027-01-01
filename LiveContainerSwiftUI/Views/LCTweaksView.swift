@@ -69,6 +69,7 @@ struct LCTweakFolderView : View {
 
     var body: some View {
         List {
+            Group {
             Section {
                 ForEach(tweakItems, id:\.self) { tweakItem in
                     HStack {
@@ -138,7 +139,8 @@ struct LCTweakFolderView : View {
                         .font(.system(size: 12))
                 }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle(isRoot ? "lc.tabView.tweaks".loc : baseUrl.lastPathComponent)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

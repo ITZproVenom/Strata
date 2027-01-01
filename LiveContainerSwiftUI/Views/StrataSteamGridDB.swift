@@ -136,6 +136,7 @@ struct StrataArtworkPicker: View {
     var body: some View {
         NavigationView {
             Form {
+                Group {
                 if hasKey {
                     Section {
                         HStack {
@@ -159,7 +160,8 @@ struct StrataArtworkPicker: View {
                 } else {
                     StrataSteamGridDBKeyForm { hasKey = StrataSteamGridDB.key != nil; search() }
                 }
-            }
+                }.strataSettingsGlassRows()
+            }.strataSettingsGlassPage()
             .navigationTitle("Artwork").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { completion(nil) } }
@@ -273,6 +275,7 @@ struct StrataArtworkSettings: View {
     private var list: [LCAppModel] { apps.filter { !($0.appInfo is StrataPhoneAppInfo) && !($0.appInfo is BuiltInSideStoreAppInfo) && !$0.appInfo.is32bitEmulator } }
     var body: some View {
         Form {
+            Group {
             if !hasKey { StrataSteamGridDBKeyForm { hasKey = StrataSteamGridDB.key != nil } }
             else {
                 Section {
@@ -313,7 +316,8 @@ struct StrataArtworkSettings: View {
                     Link("steamgriddb.com", destination: URL(string: "https://www.steamgriddb.com")!)
                 } footer: { Text("Artwork is made by SteamGridDB’s community and is meant for your own library.") }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .onAppear {
             guard !prepared else { return }; prepared = true
             // Games and Ports are ticked; without categories, everything is.

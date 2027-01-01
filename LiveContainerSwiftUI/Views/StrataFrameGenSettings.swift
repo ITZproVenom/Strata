@@ -6,6 +6,7 @@ struct StrataFrameGenSettings: View {
     @State private var sample: [String: Any] = [:]
     var body: some View {
         Form {
+            Group {
             Section {
                 Text("Experimental 2× optical-flow frame generation for compatible Metal surfaces. Other rendering paths continue normally. Restart a guest after changing its settings.")
                 Text("Displayed mode requests a doubled cadence within the screen limit. Uncapped benchmark computes extra frames offscreen and counts completed GPU work; it does not disable iOS display synchronization or make a 120 Hz screen show 240 distinct frames.").font(.footnote).foregroundStyle(.secondary)
@@ -28,7 +29,8 @@ struct StrataFrameGenSettings: View {
                 } else { Text("Launch an enabled guest to collect measurements. Non-Metal or unsupported presentation paths do not generate frames.").foregroundStyle(.secondary) }
             }
             Section { Link("MetalFG — upstream project", destination: URL(string: "https://github.com/dnullptr/MetalFG")!) }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle(selected?.displayName ?? "Frame Generation").navigationBarTitleDisplayMode(.inline)
         .task {
             while !Task.isCancelled {
