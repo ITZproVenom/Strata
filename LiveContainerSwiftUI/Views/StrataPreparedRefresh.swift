@@ -67,12 +67,16 @@ extension StrataAppleAccount {
             if await StrataAutoRefresh.tunnelReachable() { StrataPreparedRefresh.forget() }
             throw error
         }
-        StrataRefreshLog.add("Strata's profiles installed")
+        StrataRefreshLog.add("Strata's profiles installed and verified")
         StrataRenewedExpiry.record(prepared.expires)
         report("Refreshing your Home Screen apps…", 0.85)
-        let others = await installHomeScreenProfiles(prepared.homeApps, tunnel: tunnel)
+        let failures = await installHomeScreenProfiles(prepared.homeApps, tunnel: tunnel) + prepared.notes
         StrataPreparedRefresh.forget()
-        return (["Refreshed. Strata works until \(prepared.expires.formatted(date: .abbreviated, time: .shortened))."] + others + prepared.notes).joined(separator: " ")
+        if !failures.isEmpty {
+            throw StrataAddonError("Strata's profile was installed, but the full app refresh did not finish. " + failures.joined(separator: " "))
+        }
+        return "Refreshed and verified Strata and \(prepared.homeApps.count) Home Screen app profile(s). Strata works until \(prepared.expires.formatted(date: .abbreviated, time: .shortened))."
+
     }
 }
 

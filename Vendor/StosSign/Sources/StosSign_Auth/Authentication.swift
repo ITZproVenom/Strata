@@ -29,27 +29,8 @@ public final class Authentication {
     ) async throws -> (Account, AppleAPISession) {
         let sanitizedAppleID = unsanitizedAppleID.lowercased()
         let macOSClientInfo: AnisetteData = .init(machineID: anisetteData.machineID, oneTimePassword: anisetteData.oneTimePassword, localUserID: anisetteData.localUserID, routingInfo: anisetteData.routingInfo, deviceUniqueIdentifier: anisetteData.deviceUniqueIdentifier, deviceSerialNumber: anisetteData.deviceSerialNumber, deviceDescription: smsClientInfo ?? anisetteData.deviceDescription, date: anisetteData.date, locale: anisetteData.locale, timeZone: anisetteData.timeZone)
-        
-        
-        let clientDictionary: [String: Any] = [
-            "bootstrap": true,
-            "icscrec": true,
-            "pbe": false,
-            "prkgen": true,
-            "svct": "iCloud",
-            "capp": "Xcode",
-            "loc": Locale.current.identifier,
-            "X-Apple-Locale": Locale.current.identifier,
-            "X-Apple-I-MD": anisetteData.oneTimePassword,
-            "X-Apple-I-MD-M": anisetteData.machineID,
-            "X-Mme-Device-Id": anisetteData.deviceUniqueIdentifier,
-            "X-Apple-I-MD-LU": anisetteData.localUserID,
-            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
-            "X-Apple-I-SRL-NO": anisetteData.deviceSerialNumber,
-            "X-Apple-I-Client-Time": dateFormatter.string(from: anisetteData.date),
-            "X-Apple-I-TimeZone": TimeZone.current.abbreviation() ?? "PST"
-        ]
-        
+        let clientDictionary = signInClientData(anisetteData)
+
         let context = GSAContext(username: sanitizedAppleID, password: password)
         guard let publicKey = context.start() else {
             throw AppleAPIError.authenticationHandshakeFailed
@@ -326,6 +307,28 @@ public final class Authentication {
         return dictionary
     }
 
+    static func signInClientData(_ anisetteData: AnisetteData) -> [String: Any] {
+        let locale = anisetteData.locale.appleRequestIdentifier
+        return [
+            "bootstrap": true,
+            "icscrec": true,
+            "pbe": false,
+            "prkgen": true,
+            "svct": "iCloud",
+            "capp": "Xcode",
+            "loc": locale,
+            "X-Apple-Locale": locale,
+            "X-Apple-I-MD": anisetteData.oneTimePassword,
+            "X-Apple-I-MD-M": anisetteData.machineID,
+            "X-Mme-Device-Id": anisetteData.deviceUniqueIdentifier,
+            "X-Apple-I-MD-LU": anisetteData.localUserID,
+            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+            "X-Apple-I-SRL-NO": anisetteData.deviceSerialNumber,
+            "X-Apple-I-Client-Time": dateFormatter.string(from: anisetteData.date),
+            "X-Apple-I-TimeZone": anisetteData.timeZone.abbreviation() ?? "PST"
+        ]
+    }
+
     public static func makeTwoFactorCodeRequest(
         url: URL,
         dsid: String,
@@ -352,7 +355,7 @@ public final class Authentication {
             "X-Mme-Device-Id": anisetteData.deviceUniqueIdentifier,
             "X-MMe-Client-Info": anisetteData.deviceDescription,
             "X-Apple-I-Client-Time": dateFormatter.string(from: anisetteData.date),
-            "X-Apple-Locale": anisetteData.locale.identifier,
+            "X-Apple-Locale": anisetteData.locale.appleRequestIdentifier,
             "X-Apple-I-TimeZone": anisetteData.timeZone.abbreviation() ?? "PST",
             "Connection": "close"
         ]
@@ -432,14 +435,33 @@ public final class Authentication {
     }
     static func serviceError(in reply: [String: Any]) -> (code: String, message: String)? {
         guard let first = (reply["serviceErrors"] as? [[String: Any]])?.first else { return nil }
-        return (first["code"] as? String ?? "unknown", first["message"] as? String ?? first["title"] as? String ?? "")
+        let code = first["code"] as? Int ?? (first["code"] as? String).flatMap(Int.init)
+        return (code.map(String.init) ?? "unknown", first["message"] as? String ?? first["title"] as? String ?? "")
     }
-    private static func loadTrustedNumbers() async {
+
+    /// Load numbers only when a text is needed. Never guess a phone ID on lookup failure.
+    private static func loadTrustedNumbers() async -> Bool {
         do {
             let (status, reply) = try await codeRequest("/auth", method: "GET")
+            let problem = serviceError(in: reply)
+            let result = "HTTP \(status)" + (problem.map { ", Apple \($0.code)" } ?? "")
+            guard (200..<300).contains(status), problem == nil else {
+                codeTrace?("phone numbers: " + result)
+                lastCodeDelivery = "Couldn't load trusted numbers (\(result)). " + (problem?.message ?? "Try again later.")
+                return false
+            }
             trustedNumbers = numbers(in: reply)
             codeTrace?("phone numbers: HTTP \(status), \(trustedNumbers.count) found")
-        } catch { codeTrace?("phone numbers: \((error as NSError).code)") }
+            guard !trustedNumbers.isEmpty else {
+                lastCodeDelivery = "Apple didn't return a trusted number for a text message. Try your trusted devices."
+                return false
+            }
+            return true
+        } catch {
+            codeTrace?("phone numbers: \((error as NSError).code)")
+            lastCodeDelivery = "Couldn't load trusted numbers. \(error.localizedDescription)"
+            return false
+        }
     }
 
     @discardableResult
@@ -447,12 +469,15 @@ public final class Authentication {
         guard let pending = pendingTwoFactor else { return false }
         let request = makeTwoFactorCodeRequest(url: URL(string: "https://gsa.apple.com/auth/verify/trusteddevice")!, dsid: pending.dsid, idmsToken: pending.idmsToken, anisetteData: pending.anisette)
         do {
-            let (_, response) = try await AppleAPI.shared.session.data(for: request)
+            let (data, response) = try await AppleAPI.shared.session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            codeTrace?("devices: HTTP \(status)")
-            let sent = (200..<300).contains(status)
+            let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let problem = reply.flatMap(serviceError(in:))
+            let result = "HTTP \(status)" + (problem.map { ", Apple \($0.code)" } ?? "")
+            codeTrace?("devices: " + result)
+            let sent = (200..<300).contains(status) && problem == nil
             lastCodeDelivery = sent ? "Apple was asked to show a code on your devices. If none appears in a few seconds, get it by text message."
-                                    : "Apple didn't send a code to your devices (HTTP \(status))."
+                                    : "Couldn't request a code on your devices (\(result))."
             return sent
         } catch {
             codeTrace?("devices: \((error as NSError).code)")
@@ -467,11 +492,16 @@ public final class Authentication {
         await pushTrustedDeviceCode()
         return lastCodeDelivery
     }
-    /// Sends the code by text message to one of the account's trusted phone numbers instead (the first, if none is given).
+    /// Only message a known number. Let the user choose if the account has several.
     public static func sendCodeBySMS(to wanted: Int? = nil) async -> String {
         guard pendingTwoFactor != nil else { return "No sign-in is waiting for a code." }
-        if trustedNumbers.isEmpty { await loadTrustedNumbers() }
-        await textCode(to: wanted ?? trustedNumbers.first?.id ?? 1, mayRetry: true)
+        if trustedNumbers.isEmpty, await !loadTrustedNumbers() { return lastCodeDelivery }
+        let target = wanted ?? (trustedNumbers.count == 1 ? trustedNumbers.first?.id : nil)
+        guard let target, trustedNumbers.contains(where: { $0.id == target }) else {
+            lastCodeDelivery = "Choose which trusted phone number should receive the code."
+            return lastCodeDelivery
+        }
+        await textCode(to: target, mayRetry: true)
         return lastCodeDelivery
     }
     @discardableResult
@@ -481,7 +511,7 @@ public final class Authentication {
             let (status, reply) = try await codeRequest("/auth/verify/phone", method: "PUT", body: ["phoneNumber": ["id": id], "mode": "sms"])
             let problem = serviceError(in: reply)
             codeTrace?("text message: HTTP \(status)\(problem.map { " " + $0.code } ?? "")")
-            if (200..<300).contains(status) {
+            if (200..<300).contains(status), problem == nil {
                 smsNumber = id; lastCodeDelivery = "A code was sent by text message to your phone number\(digits())."
                 return true
             }
@@ -499,6 +529,10 @@ public final class Authentication {
                     return true
                 }
                 // The account doesn't have that number; Apple says which ones it has.
+                if known.count > 1 {
+                    lastCodeDelivery = "Choose which trusted phone number should receive the code."
+                    return false
+                }
                 if mayRetry { return await textCode(to: known[0].id, mayRetry: false) }
             }
             lastCodeDelivery = "Apple didn't send a text message (HTTP \(status))."
@@ -513,7 +547,7 @@ public final class Authentication {
         let (status, reply) = try await codeRequest("/auth/verify/phone/securitycode", method: "POST", body: ["securityCode": ["code": code], "phoneNumber": ["id": number], "mode": "sms"])
         let problem = serviceError(in: reply)
         codeTrace?("texted code: HTTP \(status)\(problem.map { " " + $0.code } ?? "")")
-        if (200..<300).contains(status) { return true }
+        if (200..<300).contains(status), problem == nil { return true }
         if let problem, problem.code != "-21669" { throw AppleAPIError.customError(code: Int(problem.code) ?? status, message: problem.message) }
         return false
     }
@@ -532,13 +566,15 @@ public final class Authentication {
         smsNumber = nil; trustedNumbers = []
         defer { pendingTwoFactor = nil; smsNumber = nil }
         codeTrace?(textFirst ? "Apple wants a code by text message" : alreadySent ? "Apple wants a code and says it sent one" : "Apple wants a code from a device")
-        await loadTrustedNumbers()
-        // "Already sent" codes often don't show up, so ask in every case. When Apple refuses, a text message is left.
+        // A trusted-device challenge does not require a phone lookup. Keep the SMS
+        // request out of this path unless Apple refuses the push or the user asks.
         if textFirst { _ = await sendCodeBySMS() }
         else if await pushTrustedDeviceCode() == false {
             let refusal = lastCodeDelivery
-            if await !textCode(to: trustedNumbers.first?.id ?? 1, mayRetry: true), alreadySent {
-                lastCodeDelivery = "Enter the code Apple shows on your devices. " + refusal
+            _ = await sendCodeBySMS()
+            if smsNumber == nil {
+                let hint = alreadySent ? "Enter the code Apple shows on your devices. " : ""
+                lastCodeDelivery = hint + refusal + " " + lastCodeDelivery
             }
         }
         
@@ -564,8 +600,13 @@ public final class Authentication {
         )
         verifyRequest.allHTTPHeaderFields?["security-code"] = code
         
-        let (data, _) = try await AppleAPI.shared.session.data(for: verifyRequest)
-        
+        let (data, response) = try await AppleAPI.shared.session.data(for: verifyRequest)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            codeTrace?("device code: HTTP \(status)")
+            throw AppleAPIError.customError(code: status, message: "Couldn't verify the device code (HTTP \(status)).")
+        }
+
         guard let responseDictionary = try PropertyListSerialization.propertyList(
             from: data,
             format: nil
@@ -584,7 +625,6 @@ public final class Authentication {
                     throw AppleAPIError.unknown
                 }
                 
-                let localizedDescription = errorDescription + " (\(errorCode))"
                 throw AppleAPIError.customError(code: errorCode, message: errorDescription)
             }
         }

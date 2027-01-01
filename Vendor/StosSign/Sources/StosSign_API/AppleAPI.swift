@@ -563,7 +563,7 @@ public final class AppleAPI: Sendable {
             "X-Mme-Device-Id": session.anisetteData.deviceUniqueIdentifier,
             "X-MMe-Client-Info": session.anisetteData.deviceDescription,
             "X-Apple-I-Client-Time": session.anisetteData.date.iso8601(),
-            "X-Apple-Locale": session.anisetteData.locale.identifier,
+            "X-Apple-Locale": session.anisetteData.locale.appleRequestIdentifier,
             "X-Apple-I-TimeZone": session.anisetteData.timeZone.abbreviation() ?? ""
         ]
         
@@ -618,8 +618,8 @@ public final class AppleAPI: Sendable {
             "X-Mme-Device-Id": session.anisetteData.deviceUniqueIdentifier,
             "X-MMe-Client-Info": session.anisetteData.deviceDescription,
             "X-Apple-I-Client-Time": session.anisetteData.date.iso8601(),
-            "X-Apple-Locale": session.anisetteData.locale.identifier,
-            "X-Apple-I-Locale": session.anisetteData.locale.identifier,
+            "X-Apple-Locale": session.anisetteData.locale.appleRequestIdentifier,
+            "X-Apple-I-Locale": session.anisetteData.locale.appleRequestIdentifier,
             "X-Apple-I-TimeZone": session.anisetteData.timeZone.abbreviation() ?? "GMT"
         ]
         
@@ -688,8 +688,8 @@ public final class AppleAPI: Sendable {
             "X-Mme-Device-Id": session.anisetteData.deviceUniqueIdentifier,
             "X-MMe-Client-Info": session.anisetteData.deviceDescription,
             "X-Apple-I-Client-Time": session.anisetteData.date.iso8601(),
-            "X-Apple-Locale": session.anisetteData.locale.identifier,
-            "X-Apple-I-Locale": session.anisetteData.locale.identifier,
+            "X-Apple-Locale": session.anisetteData.locale.appleRequestIdentifier,
+            "X-Apple-I-Locale": session.anisetteData.locale.appleRequestIdentifier,
             "X-Apple-I-TimeZone": session.anisetteData.timeZone.abbreviation() ?? "GMT"
         ]
         

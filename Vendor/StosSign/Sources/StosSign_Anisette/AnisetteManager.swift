@@ -457,7 +457,7 @@ public final class AnisetteManager {
         let dateString = formatter.string(from: Date())
         
         request.setValue(dateString, forHTTPHeaderField: "X-Apple-I-Client-Time")
-        request.setValue(Locale.current.identifier, forHTTPHeaderField: "X-Apple-Locale")
+        request.setValue(Locale.current.appleRequestIdentifier, forHTTPHeaderField: "X-Apple-Locale")
         request.setValue(TimeZone.current.abbreviation(), forHTTPHeaderField: "X-Apple-I-TimeZone")
         
         return request
@@ -506,16 +506,9 @@ public final class AnisetteManager {
             formattedJSON["localUserID"] = mdLu
             formattedJSON["deviceUniqueIdentifier"] = deviceId
             
-            // Generate date stuff on client
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.timeZone = TimeZone.current
-            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-            let dateString = formatter.string(from: Date())
-            
-            formattedJSON["date"] = dateString
-            formattedJSON["locale"] = Locale.current.identifier
+            // The decoder reads the trailing Z as UTC, regardless of the phone's time zone.
+            formattedJSON["date"] = ISO8601DateFormatter().string(from: Date())
+            formattedJSON["locale"] = Locale.current.appleRequestIdentifier
             formattedJSON["timeZone"] = TimeZone.current.abbreviation()
         } else {
             if let deviceDescription = json["X-MMe-Client-Info"] { formattedJSON["deviceDescription"] = deviceDescription }
@@ -526,16 +519,6 @@ public final class AnisetteManager {
             if let locale = json["X-Apple-Locale"] { formattedJSON["locale"] = locale }
             if let timeZone = json["X-Apple-I-TimeZone"] { formattedJSON["timeZone"] = timeZone }
         }
-        
-        if let response = response,
-           let version = response.value(forHTTPHeaderField: "Implementation-Version") {
-            // logger.debug("Implementation-Version: \(version)")
-        } else {
-            // logger.debug("No Implementation-Version header")
-        }
-        
-        // logger.debug("Anisette used: \(formattedJSON)")
-        // logger.debug("Original JSON: \(json)")
         
         do {
             let jsonData = try JSONEncoder().encode(formattedJSON)

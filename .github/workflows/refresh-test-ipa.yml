@@ -1,0 +1,82 @@
+name: Strata refresh test IPA
+
+on:
+  push:
+    branches:
+      - fix/home-screen-refresh
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Check toolchain
+        run: |
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK $sdk"
+          test "${sdk%%.*}" -ge 27
+      - name: Restore upstream dependencies
+        run: |
+          set -euo pipefail
+          python3 Scripts/fetch-bundled-dependencies.py
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/OpenSSL.zip" https://github.com/krzyzanowskim/OpenSSL/releases/download/3.6.5000/OpenSSL.xcframework.zip
+          echo 'f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea  '"$RUNNER_TEMP/OpenSSL.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/OpenSSL.zip" -d "$RUNNER_TEMP/openssl"
+          mv "$RUNNER_TEMP/openssl/OpenSSL.xcframework" Dependencies/OpenSSL.xcframework
+      - name: Run refresh policy tests
+        run: |
+          set -euo pipefail
+          swiftc LiveContainerSwiftUI/Models/StrataLegacyRefreshPolicy.swift Tests/legacy-refresh-tests/main.swift -o "$RUNNER_TEMP/refresh-tests"
+          "$RUNNER_TEMP/refresh-tests"
+          bash Tests/sign-in-code-tests/run.sh
+      - name: Build unsigned iPhone app
+        run: |
+          set -euo pipefail
+          xcodebuild -project LiveContainer.xcodeproj -scheme LiveContainer -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -arch arm64 \
+            -derivedDataPath "$RUNNER_TEMP/derived" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > "$RUNNER_TEMP/xcode-build.log" 2>&1 || { tail -n 180 "$RUNNER_TEMP/xcode-build.log"; exit 1; }
+          app="$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/LiveContainer.app"
+          test -d "$app/PlugIns"
+          test -d "$app/Frameworks/SideStoreSupport.framework"
+          mkdir -p "$RUNNER_TEMP/package/Payload"
+          ditto "$app" "$RUNNER_TEMP/package/Payload/LiveContainer.app"
+          mkdir -p out
+          (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/out/Strata-5.0.2-Refresh-Test-unsigned.ipa" Payload)
+          unzip -tq out/*.ipa
+          shasum -a 256 out/*.ipa | tee out/SHA256SUMS.txt
+      - name: Save IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Strata-refresh-test
+          path: out/*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-test:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Strata-refresh-test
+          path: out
+      - name: Publish experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: refresh-test-${{ github.run_number }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          gh release create "$TAG" out/* --target "$COMMIT" --prerelease \
+            --title "Strata 5.0.2 refresh test $TAG" \
+            --notes "Experimental unsigned build. Verifies installed profiles before reporting refresh; device testing still required. Back up data and sign with your own trusted sideload tool."

@@ -268,7 +268,7 @@ extension StrataAppleAccount {
         func covers(_ identity: StrataIdentity) -> Bool { identity.certificate.map { der in profiles.values.allSatisfy { $0.certificates.contains(der) } } ?? false }
     }
 
-    func planRenewal(report: @escaping @MainActor (String, Double) -> Void) async throws -> RenewalPlan {
+    func planRenewal(forceRefresh: Bool = false, report: @escaping @MainActor (String, Double) -> Void) async throws -> RenewalPlan {
 
         report("Signing in to Apple…", 0.02)
         let (session, team) = try await activeSession()
@@ -308,6 +308,16 @@ extension StrataAppleAccount {
             }
             let missing = { (profile: StrataProfile) in users.flatMap { profile.missing(signed: $0.entitlements, previous: $0.previous) } }
             var profile = try await freshProfile(id, always: false, session: session, team: team)
+            if forceRefresh {
+                let previousExpiry = max(users.map(\.previous.expiration).max() ?? .distantPast,
+                                         StrataRefreshExpiry.installedExpiry() ?? .distantPast)
+                if profile.expiration <= previousExpiry.addingTimeInterval(60) {
+                    profile = try await freshProfile(id, always: true, session: session, team: team)
+                }
+                guard profile.expiration > previousExpiry.addingTimeInterval(60) else {
+                    throw StrataAddonError("Apple didn't issue a later Strata profile. Nothing was installed.")
+                }
+            }
             if !missing(profile).isEmpty {
                 report("Restoring Strata's permissions…", 0.2)
                 let groupsOn = ((item["features"] as? [String: Any])?["APG3427HIY"] as? NSNumber)?.boolValue ?? false
@@ -337,7 +347,7 @@ extension StrataAppleAccount {
         if let prepared = StrataPreparedRefresh.current(), !interactive || StrataIdentity.pending() == nil {
             return try await installPrepared(prepared, tunnel: tunnel, report: report)
         }
-        let plan = try await planRenewal(report: report)
+        let plan = try await planRenewal(forceRefresh: true, report: report)
         let bundle = Bundle.main.bundleURL, bundles = plan.bundles, profiles = plan.profiles
 
         // A signature contains its certificate, so the certificate Strata is signed with is one found in its executable.
@@ -494,7 +504,8 @@ extension StrataAppleAccount {
                     for _ in 0..<12 where StrataAutoRefresh.shared.mobileOnly { try await Task.sleep(nanoseconds: 500_000_000) }
                 }
                 StrataRefreshLog.add("second step: start, mobile data only \(StrataAutoRefresh.shared.mobileOnly), VPN \(StrataAutoRefresh.vpnConnected()), prepared \(StrataPreparedRefresh.current() != nil)")
-                let message = try await StrataAppleAccount.shared.renew(interactive: false) { _, _ in }
+                let message = try await StrataAppleAccount.shared.runRefresh(interactive: false)
+                try Task.checkCancellation()
                 StrataRefreshLog.add("second step: DONE")
                 StrataAutoRefresh.shared.refreshedElsewhere(message)
                 completion(message, false)
@@ -511,11 +522,13 @@ extension StrataAppleAccount {
             let id = UUID(); preparing = id
             let background = UIApplication.shared.beginBackgroundTask(withName: "Strata refresh", expirationHandler: nil)
             operation = Task { @MainActor in
-                var last = "", result: (String, String)
+                defer { operation = nil }
+                var result: (String, String)
                 do {
                     await StrataAutoRefresh.shared.networkKnown()
                     StrataRefreshLog.add("shortcut: start, mobile data only \(StrataAutoRefresh.shared.mobileOnly), VPN \(StrataAutoRefresh.vpnConnected())")
-                    let message = try await StrataAppleAccount.shared.renew(interactive: false) { step, _ in if step != last { last = step; StrataRefreshLog.add("shortcut: " + step) } }
+                    let message = try await StrataAppleAccount.shared.runRefresh(interactive: false)
+                    try Task.checkCancellation()
                     StrataAutoRefresh.shared.refreshedElsewhere(message)
                     result = ("DONE", message)
                 }
@@ -525,7 +538,7 @@ extension StrataAppleAccount {
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
                 guard preparing == id else { return }   // given up on in the meantime
                 StrataRefreshLog.add("shortcut: \(result.0)" + (result.0 == "FAILED" ? " " + result.1 : ""))
-                prepared = result; preparing = nil; operation = nil
+                prepared = result; preparing = nil
             }
         }
         // iOS stops a Shortcut step after about 30 seconds. The work goes on, and the Shortcut's next step asks again.
@@ -542,5 +555,9 @@ extension StrataAppleAccount {
     @objc static func vpnConnected() -> Bool { StrataAutoRefresh.vpnConnected() }
     @objc(log:) static func log(_ event: String) { StrataRefreshLog.add(event) }
     /// Also lets go of an attempt that is stuck in a connection, which can't be interrupted.
-    @objc static func cancel() { operation?.cancel(); operation = nil; preparing = nil }
+    @objc static func cancel() {
+        // Do not start another operation until the cancelled task has actually
+        // unwound. An in-flight device service call may still be using the tunnel.
+        preparing = nil; prepared = nil; operation?.cancel()
+    }
 }

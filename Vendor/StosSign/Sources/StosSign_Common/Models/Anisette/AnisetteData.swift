@@ -7,6 +7,17 @@
 
 import Foundation
 
+public extension Locale {
+    /// Apple sign-in expects the base locale. iOS can include a region override
+    /// (en_US@rg=inzzzz) or a Unicode extension (en-US-u-rg-inzzzz).
+    var appleRequestIdentifier: String {
+        let base = identifier.prefix { $0 != "@" }
+        let parts = base.split { $0 == "_" || $0 == "-" }
+        let language = parts.prefix { $0.count > 1 }.joined(separator: "_")
+        return language.isEmpty ? "en_US" : language
+    }
+}
+
 public class AnisetteData: Codable {
     public var machineID: String
     public var oneTimePassword: String

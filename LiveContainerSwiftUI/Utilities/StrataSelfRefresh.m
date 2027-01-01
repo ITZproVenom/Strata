@@ -288,6 +288,101 @@ static NSSet<NSString *> *StrataInstalledProfileUUIDs(struct MisagentClientHandl
     return uuids;
 }
 
+
+static NSDictionary *StrataProfilePlist(NSData *data) {
+    if (data.length == 0 || data.length >= 4000000) return nil;
+    NSRange start = [data rangeOfData:[NSData dataWithBytes:"<?xml" length:5] options:0 range:NSMakeRange(0, data.length)];
+    if (start.location == NSNotFound) return nil;
+    NSRange end = [data rangeOfData:[NSData dataWithBytes:"</plist>" length:8] options:0
+                              range:NSMakeRange(start.location, data.length - start.location)];
+    if (end.location == NSNotFound) return nil;
+    id value = [NSPropertyListSerialization propertyListWithData:[data subdataWithRange:NSMakeRange(start.location, NSMaxRange(end) - start.location)]
+                                                        options:0 format:NULL error:nil];
+    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+
+static NSDictionary *StrataAppPlist(plist_t node) {
+    char *xml = NULL;
+    uint32_t length = 0;
+    if (!node || plist_to_xml(node, &xml, &length) != 0 || !xml || !length) {
+        if (xml) plist_mem_free(xml);
+        return nil;
+    }
+    NSData *data = [NSData dataWithBytes:xml length:length];
+    plist_mem_free(xml);
+    id value = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+
++ (NSDictionary<NSString *, id> *)legacyRefreshInventoryForTeam:(NSString *)team
+            pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error {
+    if (!team.length) {
+        if (error) *error = StrataRefreshError(@"Sign in with the Apple account used to sign Strata first.");
+        return nil;
+    }
+    struct AdapterHandle *adapter = NULL;
+    struct RsdHandshakeHandle *handshake = NULL;
+    struct MisagentClientHandle *profilesClient = NULL;
+    struct InstallationProxyClientHandle *appsClient = NULL;
+    uint8_t **profiles = NULL; size_t *lengths = NULL, profileCount = 0;
+    plist_t *apps = NULL; size_t appCount = 0;
+    NSMutableArray *matchingProfiles = [NSMutableArray array], *matchingApps = [NSMutableArray array];
+    NSString *prefix = [team stringByAppendingString:@"."];
+    BOOL ok = NO;
+    if (!StrataOpenTunnel(pairingPath, address, port, &adapter, &handshake, error)) return nil;
+    do {
+        if (StrataIdeviceFailed(misagent_connect_rsd(adapter, handshake, &profilesClient), @"Opening the profile service", error)) break;
+        if (StrataIdeviceFailed(misagent_copy_all(profilesClient, &profiles, &lengths, &profileCount), @"Reading installed profiles", error)) break;
+        for (size_t i = 0; i < profileCount; i++) {
+            @autoreleasepool {
+                if (!profiles[i] || !lengths[i] || lengths[i] >= 4000000) continue;
+                NSData *data = [NSData dataWithBytes:profiles[i] length:lengths[i]];
+                NSDictionary *plist = StrataProfilePlist(data);
+                NSString *appID = [plist[@"Entitlements"] isKindOfClass:NSDictionary.class] ? plist[@"Entitlements"][@"application-identifier"] : nil;
+                if ([appID isKindOfClass:NSString.class] && [appID hasPrefix:prefix] && ![appID containsString:@"*"]) {
+                    [matchingProfiles addObject:data];
+                }
+            }
+        }
+        if (StrataIdeviceFailed(installation_proxy_connect_rsd(adapter, handshake, &appsClient), @"Opening the app inventory", error)) break;
+        // Request the signature entitlements explicitly. If iOS withholds them, the app is not eligible.
+        plist_t options = plist_new_dict(), attributes = plist_new_array();
+        plist_dict_set_item(options, "ApplicationType", plist_new_string("User"));
+        const char *keys[] = {"CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName",
+                              "CFBundleShortVersionString", "ApplicationType", "Entitlements"};
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            plist_array_append_item(attributes, plist_new_string(keys[i]));
+        plist_dict_set_item(options, "ReturnAttributes", attributes);
+        struct IdeviceFfiError *browseError = installation_proxy_browse(appsClient, options, &apps, &appCount);
+        plist_free(options);
+        if (StrataIdeviceFailed(browseError, @"Reading installed apps", error)) break;
+        for (size_t i = 0; i < appCount; i++) {
+            @autoreleasepool {
+                NSDictionary *app = StrataAppPlist(apps[i]);
+                NSDictionary *entitlements = [app[@"Entitlements"] isKindOfClass:NSDictionary.class] ? app[@"Entitlements"] : nil;
+                NSString *identifier = app[@"CFBundleIdentifier"];
+                NSString *appID = entitlements[@"application-identifier"];
+                if (![identifier isKindOfClass:NSString.class] || ![appID isKindOfClass:NSString.class] ||
+                    ![appID isEqualToString:[prefix stringByAppendingString:identifier]]) continue;
+                NSString *name = app[@"CFBundleDisplayName"] ?: app[@"CFBundleName"] ?: identifier;
+                NSString *version = app[@"CFBundleShortVersionString"] ?: @"";
+                if (![name isKindOfClass:NSString.class]) name = identifier;
+                if (![version isKindOfClass:NSString.class]) version = @"";
+                [matchingApps addObject:@{@"id":identifier, @"name":name, @"version":version,
+                    @"type":app[@"ApplicationType"] ?: @"", @"entitlements":entitlements}];
+            }
+        }
+        ok = YES;
+    } while (NO);
+    if (apps) idevice_plist_array_free(apps, appCount);
+    if (profiles) misagent_free_profiles(profiles, lengths, profileCount);
+    if (appsClient) installation_proxy_client_free(appsClient);
+    if (profilesClient) misagent_client_free(profilesClient);
+    if (handshake) rsd_handshake_free(handshake);
+    if (adapter) adapter_free(adapter);
+    return ok ? @{@"apps":matchingApps, @"profiles":matchingProfiles} : nil;
+}
+
 + (BOOL)installProfiles:(NSArray<NSData *> *)profiles uuids:(NSArray<NSString *> *)uuids pairingFile:(NSString *)pairingPath
                 address:(NSString *)address port:(uint16_t)port progress:(void (^)(double, NSString *))progress error:(NSError **)error {
     if (!profiles.count || profiles.count != uuids.count) {

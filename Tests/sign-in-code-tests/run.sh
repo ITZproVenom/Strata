@@ -1,7 +1,36 @@
 #!/bin/bash
-# Compiles the verification-code part of Authentication.swift with stand-ins for its neighbours and runs the checks.
-set -e; cd "$(dirname "$0")"; S=../../Vendor/StosSign/Sources/StosSign_Auth/Authentication.swift; O=$(mktemp -d)
-{ echo 'import Foundation'; echo 'final class Authentication { static let dateFormatter = ISO8601DateFormatter()'
-  awk '/static func makeTwoFactorCodeRequest/{p=1} /Private funcs/{p=0} p' $S; awk '/MARK: Strata: asking for the code/{p=1} p' $S; } | sed 's/public nonisolated/nonisolated/; s/public static/static/; s/public struct/struct/' > $O/Code.swift
-swiftc -swift-version 5 -o $O/t $O/Code.swift main.swift 2> $O/log || { grep error: $O/log; exit 1; }
-$O/t
+# Compile the release request code with an in-memory URL protocol and no Apple connection.
+set -euo pipefail
+cd "$(dirname "$0")"
+sources=../../Vendor/StosSign/Sources
+auth="$sources/StosSign_Auth/Authentication.swift"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+{
+    cat <<'SWIFT'
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+final class Authentication {
+    static let dateFormatter = ISO8601DateFormatter()
+SWIFT
+    awk '/static func signInClientData/{p=1} /Private funcs/{p=0} p' "$auth"
+    awk '/MARK: Strata: asking for the code/{p=1} p' "$auth"
+    # Exercise the real v3 date conversion, with no provisioning or network.
+    cat <<'SWIFT'
+final class FixtureManager {
+    var localAdiPb: String?
+    let clientInfo: String? = "fixture", mdLu: String? = "fixture", deviceId: String? = "fixture"
+    func provision() async throws -> AnisetteData { throw AnisetteError.invalidAnisetteData }
+SWIFT
+    awk '/private func extractAnisetteData/{p=1; sub("private func", "func")} /^extension Data/{p=0} /^enum AnisetteError/{p=1} p' \
+        "$sources/StosSign_Anisette/AnisetteManager.swift"
+} > "$out/Code.swift"
+swiftc -swift-version 5 -o "$out/test" "$out/Code.swift" \
+    "$sources/StosSign_Common/Models/Anisette/AnisetteData.swift" \
+    "$sources/StosSign_API/AppleAPIError.swift" main.swift
+for zone in UTC Asia/Kolkata America/Los_Angeles; do
+    echo "Testing with TZ=$zone"
+    TZ="$zone" "$out/test"
+done

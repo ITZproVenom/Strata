@@ -44,3 +44,15 @@ Playtime:
 swiftc LiveContainerSwiftUI/Views/StrataPlaytimeLog.swift LiveContainerSwiftUI/Views/StrataUsage.swift Tests/playtime-tests/main.swift -o /tmp/strata-playtime-check
 /tmp/strata-playtime-check
 ```
+
+## Apple verification
+
+Run `bash Tests/sign-in-code-tests/run.sh` with a Swift 6 toolchain on macOS or Linux.
+The runner compiles the sign-in request builders, verification logic and external
+anisette date conversion from the vendored sources. A URL protocol supplies
+synthetic replies. It does not use an Apple account or contact Apple.
+
+The suite exercises phone lookup failures, trusted-device delivery and validation,
+SMS fallback, number selection, cancellation, and Apple error reporting. It repeats
+the checks with UTC, Asia/Kolkata and America/Los_Angeles as the system time zone.
+A device sign-in remains necessary to confirm code delivery.

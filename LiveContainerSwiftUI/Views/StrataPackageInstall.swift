@@ -197,12 +197,12 @@ extension StrataAppleAccount {
     }
 
     /// The App ID's profile, registering the App ID first when Apple doesn't have it (any more).
-    private func appProfile(identifier: String, name: String, extraMemory: Bool, listed: [[String: Any]], session: AppleAPISession, team: Team) async throws -> StrataProfile {
+    private func appProfile(identifier: String, name: String, extraMemory: Bool, forceNew: Bool = false, listed: [[String: Any]], session: AppleAPISession, team: Team) async throws -> StrataProfile {
         var item = listed.first { $0["identifier"] as? String == identifier }
         let appIDName = StrataPackagePolicy.appIDName(name)
         if item == nil { item = try await portal("ios/addAppId", ["identifier": identifier, "name": appIDName], session: session, team: team)["appId"] as? [String: Any] }
         guard let id = item?["appIdId"] as? String else { throw StrataAddonError("Apple didn't register an App ID for \(name).") }
-        var profile = try await freshProfile(id, always: false, session: session, team: team)
+        var profile = try await freshProfile(id, always: forceNew, session: session, team: team)
         let memoryKey = "com.apple.developer.kernel.increased-memory-limit"
         if extraMemory, profile.entitlements[memoryKey] == nil {
             _ = try await AppleAPI.shared.updateAppID(AppID(name: appIDName, identifier: id, bundleIdentifier: identifier, expirationDate: nil, features: [:]),
@@ -250,27 +250,56 @@ extension StrataAppleAccount {
         let prepared = await prepareHomeScreenApps(plan: plan, report: report)
         return await installHomeScreenProfiles(prepared.apps, tunnel: tunnel) + prepared.problems
     }
-    /// The part that needs Apple.
+    /// Discover compatible existing installations on every refresh. The installed
+    /// profile, not a stale Strata/SideStore list, is the source of truth.
     func prepareHomeScreenApps(plan: RenewalPlan, report: (String) -> Void) async -> (apps: [StrataHomeScreenApp], problems: [String]) {
         let store = StrataHomeScreenApps.shared
-        guard !store.apps.isEmpty else { return ([], []) }
-        report("Refreshing your Home Screen apps…")
-        var renewed: [StrataHomeScreenApp] = [], problems: [String] = []
+        report("Checking installed Home Screen apps…")
+        let inventory: (apps: [StrataHomeScreenApp], skipped: [String])
+        do {
+            let tunnel = try Tunnel.configured()
+            inventory = try await StrataLegacyRefreshDiscovery.scan(team: plan.team.identifier, tunnel: tunnel)
+        } catch {
+            return ([], ["Home Screen apps couldn't be verified: \(error.localizedDescription)"])
+        }
+        let discovered = Dictionary(inventory.apps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var problems = inventory.skipped.map { "\($0) wasn't refreshed: its installed profile couldn't be identified safely." }
+        // Enroll only same-team, unambiguous installed profiles. Never replace
+        // an app's signing identity, and never delete or reinstall its data.
+        for app in inventory.apps where !store.apps.contains(where: { $0.id == app.id }) { store.update(app) }
+        var renewed: [StrataHomeScreenApp] = []
         for var app in store.apps {
-            if Task.isCancelled { return ([], []) }
+            if Task.isCancelled { return ([], ["Refresh was cancelled."]) }
             do {
-                guard let previous = StrataProfile(data: app.profile) else { throw StrataAddonError("its record is damaged. Install it again.") }
+                guard let installed = discovered[app.id], installed.certificate == app.certificate,
+                      let previous = StrataProfile(data: installed.profile) else {
+                    throw StrataAddonError("the installed app or its signing certificate could not be verified; no profile was installed.")
+                }
                 let extraMemory = previous.entitlements["com.apple.developer.kernel.increased-memory-limit"] != nil
-                let profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, listed: plan.registered, session: plan.session, team: plan.team)
-                guard profile.certificates.contains(app.certificate) else { throw StrataAddonError("it was signed with a certificate that is no longer valid. Install it again; its data stays.") }
+                var profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, listed: plan.registered, session: plan.session, team: plan.team)
+                // Apple may return an existing, unexpired profile. That isn't a
+                // refresh. Request a genuinely newer one, then check again.
+                if profile.expiration <= previous.expiration.addingTimeInterval(60) {
+                    profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, forceNew: true, listed: plan.registered, session: plan.session, team: plan.team)
+                }
+                guard profile.expiration > previous.expiration.addingTimeInterval(60), StrataThisDevice.isListed(in: profile.devices) else {
+                    throw StrataAddonError("Apple didn't issue a later profile for this iPhone. Nothing was installed.")
+                }
+                guard profile.certificates.contains(app.certificate) else {
+                    throw StrataAddonError("its signing certificate is no longer accepted. Re-sign the original IPA with the current certificate; no app was deleted.")
+                }
                 let lacking = profile.missing(signed: previous.entitlements, previous: previous)
                 guard lacking.isEmpty else { throw StrataAddonError("Apple's new profile lacks \(lacking.joined(separator: ", ")).") }
                 app.profile = profile.data; app.problem = nil
                 renewed.append(app)
-            } catch { app.problem = error.localizedDescription; store.update(app); problems.append("\(app.name) wasn't refreshed: \(error.localizedDescription)") }
+            } catch {
+                app.problem = error.localizedDescription; store.update(app)
+                problems.append("\(app.name) wasn't refreshed: \(error.localizedDescription)")
+            }
         }
         return (renewed, problems)
     }
+
     /// The part that needs the VPN.
     func installHomeScreenProfiles(_ prepared: [StrataHomeScreenApp], tunnel: Tunnel) async -> [String] {
         // One removed from the list in the meantime stays removed.
@@ -282,7 +311,7 @@ extension StrataAppleAccount {
                 try StrataSelfRefresh.installProfiles(data, uuids: uuids, pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port) { _, _ in }
             }.value
             renewed.forEach(store.update)
-            return ["\(renewed.count) Home Screen app\(renewed.count == 1 ? "" : "s") refreshed too."]
+            return []
         } catch { return ["Your Home Screen apps weren't refreshed: \(error.localizedDescription)"] }
     }
 }
@@ -382,6 +411,13 @@ struct StrataHomeScreenAppsView: View {
                 }
             } header: { Text("Install an app") } footer: {
                 Text("The app gets its own icon and runs directly in iOS, without Strata. Connect \(StrataVPN.name) first. With a free Apple account iOS allows three such apps at a time, Strata included, and Apple registers at most 10 new apps in 7 days. Apps you add inside Strata have no such limit. Features that need Apple's approval, like notifications from a server or iCloud, don't work in apps signed this way.")
+            }
+            Section {
+                NavigationLink { StrataLegacyRefreshView() } label: {
+                    Label("Import previous SideStore apps", systemImage: "arrow.down.doc")
+                }
+            } footer: {
+                Text("Find compatible apps already installed on this iPhone without deleting their data.")
             }
             if !message.isEmpty, !account.refreshing { Section { Text(message).font(.footnote).textSelection(.enabled).accessibilityIdentifier("homeapps.status") } }
             if !store.apps.isEmpty {

@@ -301,7 +301,7 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
     if (!LCSharedUtils.certificatePassword && !isSideStore) {
 #if !TARGET_OS_SIMULATOR
         if(@available(iOS 26.0 ,*))  {
-            return @"JITLess mode is required since iOS 26. Strata needs its signing certificate first. \nOpen Strata's Settings -> Apple Account & Signing and sign in";
+            return @"JITLess mode is required since iOS 26. Strata needs its signing certificate first. \nOpen Strata's Settings -> Apple Account & Signing, sign in, then choose Use the certificate Strata is installed with. If none is available, create a certificate and refresh Strata.";
         }
 #endif
         if (checkJITEnabled()) init_bypassDyldLibValidation();
@@ -342,7 +342,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if (!LCSharedUtils.certificatePassword && !isSideStore) {
 #if !TARGET_OS_SIMULATOR
         if(@available(iOS 26.0 ,*))  {
-            return @"JITLess mode is required since iOS 26. Strata needs its signing certificate first. \nOpen Strata's Settings -> Apple Account & Signing and sign in";
+            return @"JITLess mode is required since iOS 26. Strata needs its signing certificate first. \nOpen Strata's Settings -> Apple Account & Signing, sign in, then choose Use the certificate Strata is installed with. If none is available, create a certificate and refresh Strata.";
         }
 #endif
         // First of all, let's check if we have JIT

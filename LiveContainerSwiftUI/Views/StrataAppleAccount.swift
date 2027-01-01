@@ -552,8 +552,12 @@ struct StrataAppleAccountView: View {
                             }
                             Text(cert.name).font(.caption).foregroundStyle(.secondary)
                             if let expires = cert.expires { Text("Expires " + expires.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary) }
+                            if !install.certificateSerials.contains(cert.serial) {
+                                Button("Review revocation…") { confirmRevoke = cert }
+                                    .font(.footnote).disabled(account.busy || account.refreshing)
+                            }
                         }
-                        .swipeActions {
+                        .swipeActions(allowsFullSwipe: false) {
                             if !install.certificateSerials.contains(cert.serial) {
                                 Button("Revoke", role: .destructive) { confirmRevoke = cert }
                             }
@@ -563,7 +567,7 @@ struct StrataAppleAccountView: View {
                         .disabled(account.busy || account.refreshing)
                         .accessibilityIdentifier("account.createCertificate")
                 } header: { Text("Development certificates") } footer: {
-                    Text("Swipe to revoke a certificate you no longer use (free accounts have a small limit). The one marked Strata signs Strata itself and can't be revoked here. You only need to create one if a refresh asks for it, or to sign added apps when no certificate is ready.")
+                    Text("Tap Review revocation or swipe to review a certificate you no longer use (free accounts have a small limit). The one marked Strata signs Strata itself and can't be revoked here. You only need to create one if a refresh asks for it, or to sign added apps when no certificate is ready.")
                 }
                 Section("App IDs") {
                     ForEach(account.appIDs, id: \.identifier) { id in

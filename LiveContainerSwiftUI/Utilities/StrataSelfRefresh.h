@@ -30,6 +30,11 @@ applicationIdentifier:(NSString *)applicationIdentifier work:(NSURL *)work error
 /// Strata keeps running until the new profiles expire. Fails unless every profile is found on the device afterwards.
 + (BOOL)installProfiles:(NSArray<NSData *> *)profiles uuids:(NSArray<NSString *> *)uuids pairingFile:(NSString *)pairingPath
                 address:(NSString *)address port:(uint16_t)port progress:(void (^)(double fraction, NSString *step))progress error:(NSError **)error;
+/// Read the installed user-app metadata and provisioning profiles for this team only.
+/// Used for opt-in migration; this does not install or remove anything.
++ (nullable NSDictionary<NSString *, id> *)legacyRefreshInventoryForTeam:(NSString *)team
+            pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error
+    NS_SWIFT_NAME(legacyRefreshInventory(team:pairingFile:address:port:));
 /// This iPhone's identifier (UDID), which Apple needs to register it. Asks the iPhone itself through the VPN.
 + (nullable NSString *)deviceIdentifierWithPairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error
     NS_SWIFT_NAME(deviceIdentifier(pairingFile:address:port:));
