@@ -147,6 +147,8 @@ extension StrataAppleAccount {
     /// Gives the prepared profiles to iOS through the VPN. The host and apps are separate
     /// checkpoints so an app failure can be retried without requesting a second host renewal.
     func installPrepared(_ prepared: StrataPreparedRefresh, tunnel: Tunnel, report: @escaping @MainActor (String, Double) -> Void) async throws -> String {
+        var timings = StrataRefreshLog.Timings()
+        defer { timings.finish("apply") }
         var state = prepared
         let recovering = state.hasVerifiedHost
         let refresh = StrataAutoRefresh.shared
@@ -162,7 +164,9 @@ extension StrataAppleAccount {
         case .needsVPN: throw StrataAddonError("Apple's new profiles are ready. Connect \(StrataVPN.name) to finish.")
         case .install: break
         }
+        timings.mark("network-and-tunnel")
         try await verifyHost(state, tunnel: tunnel, report: report)
+        timings.mark("host-install-and-readback")
         state.hasVerifiedHost = true
         try state.checkCurrent()
         try state.checkpoint()
@@ -193,6 +197,7 @@ extension StrataAppleAccount {
         }
 
         var failures = try await applyQueued()
+        timings.mark("app-verification-install-and-readback")
         if recovering, state.homeApps.isEmpty, !state.notes.isEmpty, failures.isEmpty {
             // Discovery/portal may have been unavailable on cellular during the initial preparation.
             // Re-plan only the apps; the verified host never depends on Apple issuing yet another newer profile.
@@ -222,6 +227,26 @@ extension StrataAppleAccount {
 
 /// When each part of a refresh happened, for finding out why one didn't finish. Holds no account details.
 enum StrataRefreshLog {
+    /// Monotonic, device-local and bounded. All labels are static literals, never account or app data.
+    @MainActor struct Timings {
+        private let start: TimeInterval
+        private var previous: TimeInterval
+        private var segments: [String] = []
+        init() {
+            let now = ProcessInfo.processInfo.systemUptime
+            self.start = now; self.previous = now
+        }
+        mutating func mark(_ stage: StaticString) {
+            let now = ProcessInfo.processInfo.systemUptime
+            segments.append("\(stage)=\(Int((now - previous) * 1000))ms")
+            previous = now
+        }
+        func finish(_ operation: StaticString) {
+            let now = ProcessInfo.processInfo.systemUptime
+            let total = Int((now - start) * 1000), tail = Int((now - previous) * 1000)
+            StrataRefreshLog.add("timing \(operation): " + (segments + ["remaining=\(tail)ms", "total=\(total)ms"]).joined(separator: " "))
+        }
+    }
     private static let file = LCPath.docPath.appendingPathComponent("Strata3/RefreshLog.txt")
     @MainActor static func add(_ event: String) {
         let format = DateFormatter(); format.locale = Locale(identifier: "en_US_POSIX"); format.dateFormat = "yyyy-MM-dd HH:mm:ss.S"

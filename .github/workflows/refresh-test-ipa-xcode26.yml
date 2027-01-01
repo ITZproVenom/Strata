@@ -3,6 +3,9 @@ name: Strata refresh test IPA (Xcode 26 fallback)
 on:
   push:
     branches: [fix/home-screen-refresh]
+  pull_request:
+    branches: [fix/home-screen-refresh]
+    types: [opened, reopened, synchronize]
 
 # This produces an experimental unsigned IPA only, from the approved public
 # fork and test branch. Never publish/replace stable, upstream, or latest releases.
@@ -16,7 +19,12 @@ concurrency:
 jobs:
   build:
     # Fail closed BEFORE allocating a runner; never use private paid minutes.
-    if: github.repository == 'ITZproVenom/Strata' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/fix/home-screen-refresh' && !github.event.deleted
+    # An explicitly scoped, read-only pre-merge job; never build external PR code.
+    if: >-
+      github.repository == 'ITZproVenom/Strata' && github.event.repository.visibility == 'public' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/fix/home-screen-refresh' && !github.event.deleted) ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.head.ref == 'perf/refresh-measurement' && github.event.pull_request.base.ref == 'fix/home-screen-refresh'))
     runs-on: macos-26-intel
     timeout-minutes: 45
     outputs:
@@ -25,6 +33,7 @@ jobs:
       run:
         shell: bash
     env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       IPA_NAME: Strata-5.0.2-Refresh-Test-Xcode26-unsigned.ipa
     steps:
@@ -41,7 +50,7 @@ jobs:
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.CANDIDATE_SHA }}
           submodules: recursive
           persist-credentials: false
 
@@ -58,13 +67,14 @@ jobs:
       - name: Test refresh policy and sign-in request fixtures
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           xcrun swiftc -swift-version 5 LiveContainerSwiftUI/Models/StrataLegacyRefreshPolicy.swift \
             Tests/legacy-refresh-tests/main.swift -o "$RUNNER_TEMP/refresh-tests"
           "$RUNNER_TEMP/refresh-tests"
           xcrun swiftc -swift-version 5 LiveContainerSwiftUI/Models/StrataProfileRenewalPolicy.swift \
             Tests/profile-renewal-tests/main.swift -o "$RUNNER_TEMP/profile-renewal"
           "$RUNNER_TEMP/profile-renewal"
+          python3 Tests/refresh-flow-tests/run.py
           bash Tests/sign-in-code-tests/run.sh
 
       - name: Test synthetic Mach-O signature proof (host only)
@@ -150,7 +160,7 @@ jobs:
           from pathlib import Path
           import json, os, plistlib, zipfile
 
-          sha = os.environ["GITHUB_SHA"]
+          sha = os.environ["CANDIDATE_SHA"]
           lock = json.loads(Path("Scripts/bundled-dependencies.json").read_text())
           base = "Payload/LiveContainer.app/"
           source_metadata = plistlib.loads(Path("LiveContainer/Info.plist").read_bytes())
@@ -205,7 +215,7 @@ jobs:
           grep -E '[[:space:]]T[[:space:]]+_StrataCopyVerifiedMachOIdentity$' "$RUNNER_TEMP/zsign-exports.txt"
           (cd out && shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
           printf 'Source: %s\nXcode: 26.6 (17F113)\niPhoneOS SDK: 26.5\nXcode-26.patch SHA256: c98800c2e2c9b60c94426d85f6786cb9f1a85029edf651e8527ff4954cc1fd54\nCompatibility IPA SHA256: e7408a55a73e4769f48afc48716e1ac7dd85b5e4eb541b8e423b20ab239b53d4\nWorkflow run: %s (attempt %s)\n' \
-            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > out/BUILD.txt
+            "$CANDIDATE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > out/BUILD.txt
 
       - name: Save verified test artifact
         id: save

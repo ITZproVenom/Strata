@@ -22,6 +22,17 @@ func run() {
     func version(_ uuid: String, _ seconds: Double) -> Version {
         Version(uuid: uuid, expiry: now.addingTimeInterval(seconds))
     }
+    expect(Policy.isExactPortalProfile(bundleID: bare, team: "TEST123456", appID: app, profileTeam: "TEST123456"), "exact ownership before using portal ID")
+    for (id, entTeam) in [("TEST123456.example.other", "TEST123456"), ("TEST123456.example.*", "TEST123456"), (app, "OTHER99999"), (app, nil)] as [(String, String?)] {
+        expect(!Policy.isExactPortalProfile(bundleID: bare, team: "TEST123456", appID: id, profileTeam: entTeam), "refuse mutation on wrong or unproven app/team binding")
+    }
+    let full = now.addingTimeInterval(7 * 86_400)
+    expect(!Policy.needsReplacement(expiry: full, now: now, baseline: nil, force: false), "fresh install: don't replace fresh profile")
+    expect(!Policy.needsReplacement(expiry: full, now: now, baseline: full.addingTimeInterval(-61), force: false), "advanced profile: one request only")
+    expect(Policy.needsReplacement(expiry: full, now: now, baseline: full.addingTimeInterval(-60), force: false), "60-second boundary forces replacement from first response")
+    expect(Policy.needsReplacement(expiry: full, now: now, baseline: full, force: false), "no advance triggers replacement without re-fetch")
+    expect(Policy.needsReplacement(expiry: now.addingTimeInterval(6 * 86_400), now: now, baseline: nil, force: false), "old profile still refreshed")
+    expect(Policy.needsReplacement(expiry: full, now: now, baseline: nil, force: true), "capability or device change forces replacement")
     let previous = version(a, 100)
     let candidate = version(b, 1000)
     func decide(team: String = "TEST123456", bundle: String = bare, signed: String = app,
