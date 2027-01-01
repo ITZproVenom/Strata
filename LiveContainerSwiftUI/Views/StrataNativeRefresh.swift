@@ -221,7 +221,7 @@ extension StrataAppleAccount {
     }
     /// Apple keeps handing out the profile it already made, so an older one is deleted there first. That doesn't
     /// touch the profile installed on this iPhone.
-    func freshProfile(_ appIDID: String, always: Bool, session: AppleAPISession, team: Team) async throws -> StrataProfile {
+    func freshProfile(_ appIDID: String, always: Bool, baseline: Date? = nil, beforeMutation: () throws -> Void = {}, session: AppleAPISession, team: Team) async throws -> StrataProfile {
         var always = always, first: (profile: StrataProfile, portalID: String)
         do {
             first = try await downloadProfile(appIDID, session: session, team: team)
@@ -231,7 +231,9 @@ extension StrataAppleAccount {
             _ = try await registerDevice(session: session, team: team)
             first = try await downloadProfile(appIDID, session: session, team: team)
         }
-        guard always || first.profile.expiration.timeIntervalSinceNow < 6.5 * 86_400, !first.portalID.isEmpty else { return first.profile }
+        guard !first.portalID.isEmpty, StrataProfileRenewalPolicy.needsReplacement(expiry: first.profile.expiration, now: Date(), baseline: baseline, force: always) else { return first.profile }
+        try Task.checkCancellation()
+        try beforeMutation()
         _ = try? await portal("ios/deleteProvisioningProfile", ["provisioningProfileId": first.portalID], session: session, team: team)
         return try await downloadProfile(appIDID, session: session, team: team).profile
     }
@@ -283,8 +285,11 @@ extension StrataAppleAccount {
 
     func planRenewal(forceRefresh: Bool = false, report: @escaping @MainActor (String, Double) -> Void) async throws -> RenewalPlan {
 
+        var timings = StrataRefreshLog.Timings()
+        defer { timings.finish("plan-host") }
         report("Signing in to Apple…", 0.02)
         let (session, team) = try await activeSession()
+        timings.mark("sign-in")
         try Task.checkCancellation()
 
         // What Strata and each extension are signed with now. With "Use Main Profile" they share one App ID.
@@ -304,6 +309,7 @@ extension StrataAppleAccount {
             bundles[relative] = (String(appID.dropFirst(team.identifier.count + 1)), entitlements, previous)
         }
 
+        timings.mark("host-inspection")
         report("Getting new profiles from Apple…", 0.1)
         var registered = try await portal("ios/listAppIds", session: session, team: team)["appIds"] as? [[String: Any]] ?? []
         var profiles: [String: StrataProfile] = [:]   // by App ID
@@ -321,13 +327,10 @@ extension StrataAppleAccount {
                 throw StrataAddonError("Apple didn't return the App ID \(identifier).")
             }
             let missing = { (profile: StrataProfile) in users.flatMap { profile.missing(signed: $0.entitlements, previous: $0.previous) } }
-            var profile = try await freshProfile(id, always: false, session: session, team: team)
             let previousExpiry = max(users.map(\.previous.expiration).max() ?? .distantPast,
                                      StrataRefreshExpiry.installedExpiry() ?? .distantPast)
+            var profile = try await freshProfile(id, always: false, baseline: forceRefresh ? previousExpiry : nil, session: session, team: team)
             if forceRefresh {
-                if profile.expiration <= previousExpiry.addingTimeInterval(60) {
-                    profile = try await freshProfile(id, always: true, session: session, team: team)
-                }
                 guard profile.expiration > previousExpiry.addingTimeInterval(60) else {
                     throw StrataAddonError("Apple didn't issue a later Strata profile. Nothing was installed.")
                 }
@@ -351,6 +354,7 @@ extension StrataAppleAccount {
             if forceRefresh, profile.expiration <= previousExpiry.addingTimeInterval(60) { throw StrataAddonError("The final profile from Apple did not extend the installed expiry. Nothing was installed.") }
             profiles[identifier] = profile
         }
+        timings.mark("portal")
         return RenewalPlan(session: session, team: team, bundles: bundles, profiles: profiles, registered: registered)
     }
 

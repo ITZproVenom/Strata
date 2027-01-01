@@ -233,21 +233,22 @@ extension StrataAppleAccount {
     }
 
     /// The App ID's profile, registering the App ID first when Apple doesn't have it (any more).
-    private func appProfile(identifier: String, name: String, extraMemory: Bool, forceNew: Bool = false, listed: [[String: Any]], session: AppleAPISession, team: Team) async throws -> StrataProfile {
+    private func appProfile(identifier: String, name: String, extraMemory: Bool, baseline: Date? = nil, beforeMutation: () throws -> Void = {}, listed: [[String: Any]], session: AppleAPISession, team: Team) async throws -> StrataProfile {
         try Task.checkCancellation()
         var item = listed.first { $0["identifier"] as? String == identifier }
         let appIDName = StrataPackagePolicy.appIDName(name)
         if item == nil { item = try await portal("ios/addAppId", ["identifier": identifier, "name": appIDName], session: session, team: team)["appId"] as? [String: Any] }
         guard let id = item?["appIdId"] as? String else { throw StrataAddonError("Apple didn't register an App ID for \(name).") }
         try Task.checkCancellation()
-        var profile = try await freshProfile(id, always: forceNew, session: session, team: team)
+        var profile = try await freshProfile(id, always: false, baseline: baseline, beforeMutation: beforeMutation, session: session, team: team)
         let memoryKey = "com.apple.developer.kernel.increased-memory-limit"
         if extraMemory, profile.entitlements[memoryKey] == nil {
             try Task.checkCancellation()
+            try beforeMutation()
             _ = try await AppleAPI.shared.updateAppID(AppID(name: appIDName, identifier: id, bundleIdentifier: identifier, expirationDate: nil, features: [:]),
                                                       capabilities: ["INCREASED_MEMORY_LIMIT"], team: team, session: session)
             try Task.checkCancellation()
-            profile = try await freshProfile(id, always: true, session: session, team: team)
+            profile = try await freshProfile(id, always: true, beforeMutation: beforeMutation, session: session, team: team)
         }
         guard profile.applicationIdentifier == team.identifier + "." + identifier, profile.expiration > Date() else { throw StrataAddonError("Apple's profile for \(name) can't be used.") }
         return profile
@@ -345,7 +346,8 @@ extension StrataAppleAccount {
     /// certificate. The OS's display signer is only an additional continuity
     /// check; the certificate is pinned from the chosen, exact one-cert profile.
     private func continuityEvidence(for tracked: StrataHomeScreenApp, team: String, device: String,
-                                    tunnel: Tunnel, recovery: Data? = nil) async throws -> Evidence {
+                                    tunnel: Tunnel, recovery: Data? = nil,
+                                    preparing snapshot: [String: Any]? = nil) async throws -> Evidence {
         try Task.checkCancellation()
         guard tracked.profileOnlyCompatibility == true,
               let instance = tracked.installInstance, !instance.isEmpty,
@@ -361,10 +363,16 @@ extension StrataAppleAccount {
               baseline.entitlements["com.apple.developer.team-identifier"] as? String == team
         else { throw CompatibilityContinuityError("the profile-only enrollment no longer has a valid continuity baseline. It was not refreshed.") }
 
-        let inventory = try await Task.detached(priority: .userInitiated) {
-            try StrataSelfRefresh.legacyRefreshInventory(team: team, only: [tracked.id],
-                pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port)
-        }.value
+        let inventory: [String: Any]
+        if let snapshot {
+            inventory = snapshot
+        } else {
+            // Each apply/retry must re-observe this exact app (NOT the preparation snapshot).
+            inventory = try await Task.detached(priority: .userInitiated) {
+                try StrataSelfRefresh.legacyRefreshInventory(team: team, only: [tracked.id],
+                    pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port)
+            }.value
+        }
         try Task.checkCancellation()
         guard inventory["profilesComplete"] as? Bool == true,
               let paired = inventory["device"] as? String,
@@ -394,15 +402,19 @@ extension StrataAppleAccount {
             throw CompatibilityContinuityError("the installed app no longer qualifies for profile-only compatibility.")
         }
 
-        let decoded = profiles.compactMap { StrataProfile(data: $0) }
-        guard !decoded.isEmpty, decoded.count == profiles.count else {
+        let allDecoded = profiles.compactMap { StrataProfile(data: $0) }
+        guard !allDecoded.isEmpty, allDecoded.count == profiles.count else {
             throw CompatibilityContinuityError("one or more relevant installed profiles could not be read.")
         }
         // The scoped bridge also returns related and covering wildcard profiles.
         // We don't know that nested code is absent; a different related profile
         // is ambiguous evidence. Keep all eligible certificates and permissions
         // identical to the expressly selected baseline, not merely the app ID.
-        guard decoded.allSatisfy({ $0.applicationIdentifier == baseline.applicationIdentifier &&
+        let decoded = snapshot == nil ? allDecoded : allDecoded.filter {
+            $0.applicationIdentifier == baseline.applicationIdentifier ||
+            StrataLegacyRefreshPolicy.conflicts(profileAppID: $0.applicationIdentifier, exactAppID: baseline.applicationIdentifier)
+        }
+        guard !decoded.isEmpty, decoded.allSatisfy({ $0.applicationIdentifier == baseline.applicationIdentifier &&
             $0.certificates == [tracked.certificate] && UUID(uuidString: $0.uuid) != nil &&
             ProfileRule.listsDevices([device], in: $0.devices) &&
             NSDictionary(dictionary: $0.entitlements).isEqual(to: baseline.entitlements) })
@@ -447,12 +459,25 @@ extension StrataAppleAccount {
             return ([], ["Selected Home Screen apps weren't refreshed: the signing team does not match this installation."])
         }
         report("Checking selected Home Screen apps…")
-        let inventory: [StrataHomeScreenApp], device: String, tunnel: Tunnel
+        let inventory: [StrataHomeScreenApp], snapshot: [String: Any], device: String, tunnel: Tunnel
+        var timings = StrataRefreshLog.Timings()
+        defer { timings.finish("prepare-apps") }
         do {
             tunnel = try Tunnel.configured()
-            device = try await pairedDevice(tunnel)
+            let ids = Set(selected.map(\.id))
+            snapshot = try await Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try StrataSelfRefresh.legacyRefreshInventory(team: team, only: ids,
+                    pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port)
+            }.value
+            try Task.checkCancellation()
+            guard let liveDevice = snapshot["device"] as? String, StrataLegacyRefreshPolicy.deviceKey(liveDevice) != nil else {
+                throw StrataAddonError("The paired iPhone's identity could not be verified.")
+            }
+            device = liveDevice
             let strictIDs = Set(selected.filter { $0.profileOnlyCompatibility != true }.map(\.id))
-            inventory = strictIDs.isEmpty ? [] : try await StrataLegacyRefreshDiscovery.scan(team: team, tunnel: tunnel, only: strictIDs).apps
+            inventory = strictIDs.isEmpty ? [] : try StrataLegacyRefreshDiscovery.verified(inventory: snapshot, team: team, only: strictIDs).apps
+            timings.mark("inventory")
         } catch { return ([], ["Selected Home Screen apps couldn't be verified: \(error.localizedDescription)"]) }
         // Discovery is evidence, not enrollment. Do not look up unrelated apps at Apple, add
         // them to the refresh list, or report unrelated inventory entries as refresh failures.
@@ -465,7 +490,7 @@ extension StrataAppleAccount {
                 }
                 let compatibility = app.profileOnlyCompatibility == true
                 let live = compatibility
-                    ? try await continuityEvidence(for: app, team: team, device: device, tunnel: tunnel)
+                    ? try await continuityEvidence(for: app, team: team, device: device, tunnel: tunnel, preparing: snapshot)
                     : try evidence(for: app, in: inventory, team: team, device: device)
                 guard !compatibility || plan.registered.contains(where: { $0["identifier"] as? String == app.id && $0["appIdId"] is String }) else {
                     throw StrataAddonError("the selected App ID no longer exists at Apple; profile-only mode will not recreate it.")
@@ -473,14 +498,12 @@ extension StrataAppleAccount {
                 let baseline = ProfileRule.Version(uuid: live.profile.uuid, expiry: live.profile.expiration)
                 // The limited mode must not alter capabilities or bring back missing App IDs.
                 let extraMemory = !compatibility && live.signed["com.apple.developer.kernel.increased-memory-limit"] as? Bool == true
-                var profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, listed: plan.registered, session: plan.session, team: plan.team)
-                try Task.checkCancellation()
-                if !ProfileRule.advances(profile.expiration, over: baseline.expiry) {
-                    guard store.apps.contains(where: { $0.matchesSelection(app) }) else {
-                        throw StrataAddonError("it is no longer selected.")
-                    }
-                    profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, forceNew: true, listed: plan.registered, session: plan.session, team: plan.team)
-                }
+                let profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, baseline: baseline.expiry,
+                    beforeMutation: {
+                        guard store.apps.contains(where: { $0.matchesSelection(app) }) else {
+                            throw StrataAddonError("it is no longer selected.")
+                        }
+                    }, listed: plan.registered, session: plan.session, team: plan.team)
                 try Task.checkCancellation()
                 guard decision(profile, tracked: app, team: team, device: device, live: live, baseline: baseline) == .install else {
                     throw StrataAddonError("Apple didn't issue a later compatible profile for its exact App ID, device, signing certificate and permissions.")
@@ -493,6 +516,7 @@ extension StrataAppleAccount {
                 problems.append("\(app.name) wasn't prepared: \(error.localizedDescription)")
             }
         }
+        timings.mark("verify-and-provision")
         return (renewed, problems)
     }
 

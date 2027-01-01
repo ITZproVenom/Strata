@@ -22,6 +22,12 @@ import Security
                                                          address: tunnel.address, port: tunnel.port)
         }.value
         try Task.checkCancellation()
+        return try verified(inventory: inventory, team: team, only: ids)
+    }
+
+    /// Reuse a single scoped *preparation* snapshot. Apply always reads the phone again.
+    static func verified(inventory: [String: Any], team: String, only ids: Set<String>?) throws
+        -> (apps: [StrataHomeScreenApp], skipped: [String]) {
         guard let device = inventory["device"] as? String, StrataLegacyRefreshPolicy.deviceKey(device) != nil,
               let host = Bundle.main.bundleIdentifier,
               let rows = inventory["apps"] as? [[String: Any]], let data = inventory["profiles"] as? [Data] else {

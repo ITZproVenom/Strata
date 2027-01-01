@@ -20,6 +20,13 @@ enum StrataProfileRenewalPolicy {
             && candidate.timeIntervalSince(baseline) > 60
     }
 
+    /// Decide using the *already fetched* profile, before issuing any mutation.
+    /// The caller still validates the returned profile against live signing evidence.
+    static func needsReplacement(expiry: Date, now: Date, baseline: Date?, force: Bool) -> Bool {
+        force || expiry.timeIntervalSince(now) < 6.5 * 86_400
+            || baseline.map { !advances(expiry, over: $0) } == true
+    }
+
     /// UDIDs can be presented in legacy (40 hex) or modern (24 hex, often with one dash) form.
     /// When the precise device is unknown, all possible device IDs must be covered.
     static func listsDevices(_ expected: Set<String>, in listed: Set<String>) -> Bool {
