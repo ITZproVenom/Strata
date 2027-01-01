@@ -296,6 +296,7 @@ struct StrataForgeView: View {
 
     var body: some View {
         Form {
+            Group {
             Section {
                 Text("Forge sends the diagnostics you choose to an AI provider with your own API key, shows what it finds and the file changes it proposes. Nothing changes until you approve a change, and every change can be rolled back.")
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -367,7 +368,8 @@ struct StrataForgeView: View {
                     }
                 } header: { Text("Applied changes") } footer: { Text("Newest first. Rolling back restores the file as it was before that change.") }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("Strata Forge").navigationBarTitleDisplayMode(.inline)
         .onAppear { if forge.target == nil || !builders.contains(where: { $0.id == forge.target?.id }) { forge.target = builders.first }; forge.scan() }
         .sheet(item: $preview) { patch in StrataForgePatchPreview(patch: patch, documents: forge.documents) { forge.apply(patch); preview = nil } }
@@ -379,6 +381,7 @@ struct StrataForgeView: View {
 
     private var providers: some View {
         Form {
+            Group {
             ForEach(StrataForgeProvider.allCases) { provider in
                 Section {
                     SecureField(StrataForgeKeychain.key(provider) == nil ? "API key" : "API key saved (enter to replace)", text: Binding(get: { keyInputs[provider] ?? "" }, set: { keyInputs[provider] = $0 }))
@@ -394,7 +397,8 @@ struct StrataForgeView: View {
                 } header: { Text(provider.name) } footer: { Text(provider.keyHelp) }
             }
             Section { Text("Keys are stored only in this iPhone's Keychain. Claude requests ask for a safe fallback model if one is declined (Anthropic's server-side fallback).").font(.footnote) }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("API Keys")
     }
 }
@@ -428,7 +432,7 @@ struct StrataForgePatchPreview: View {
                         Text(line.0).font(.system(.caption, design: .monospaced)).foregroundStyle(line.1).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }.padding()
-            }
+            }.strataSettingsGlassPage()
             .navigationTitle(patch.path).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

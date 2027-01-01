@@ -543,6 +543,7 @@ struct LCSourcesView: View {
                     }
                 }
             }
+            .strataSettingsGlassPage()
             .navigationTitle("lc.tabView.sources".loc)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -743,6 +744,7 @@ private struct ManageSourcesSheet: View {
     var body: some View {
         NavigationView {
             List {
+                Group {
                 Section {
                     if viewModel.sources.isEmpty {
                         Text("lc.sources.empty".loc)
@@ -802,7 +804,8 @@ private struct ManageSourcesSheet: View {
                 } header: {
                     Text("lc.sources.manage.manual".loc)
                 }
-            }
+                }.strataSettingsGlassRows()
+            }.strataSettingsGlassPage()
             .listStyle(.insetGrouped)
             .navigationTitle("lc.sources.addSource".loc)
             .toolbar {

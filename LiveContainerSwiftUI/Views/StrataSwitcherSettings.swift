@@ -6,6 +6,7 @@ struct StrataSwitcherSettings: View {
     @State private var pinned: [String] = []
     var body: some View {
         Form {
+            Group {
             Section {
                 Toggle("App Switcher", isOn: $enabled).accessibilityIdentifier("strata.switcher.enabled")
             } footer: { Text(enabled ? "Three-finger tap shows running apps and your pinned shortcuts, in Strata and inside apps." : "Off: a three-finger tap goes to the app, as without Strata.") }
@@ -23,7 +24,8 @@ struct StrataSwitcherSettings: View {
                 }
             }
             }
-        }.navigationTitle("App Switcher").navigationBarTitleDisplayMode(.inline)
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle("App Switcher").navigationBarTitleDisplayMode(.inline)
             .onAppear { pinned = LCUtils.appGroupUserDefault.stringArray(forKey: "StrataSwitcherPinnedApps") ?? [] }
     }
 }

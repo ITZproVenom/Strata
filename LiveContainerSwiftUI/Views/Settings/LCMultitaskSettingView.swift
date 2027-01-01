@@ -22,6 +22,7 @@ struct LCMultitaskSettingView: View {
     
     var body: some View {
         List {
+            Group {
             Section {
                 if(UIApplication.shared.supportsMultipleScenes) {
                     Picker(selection: $multitaskMode) {
@@ -85,7 +86,8 @@ struct LCMultitaskSettingView: View {
                     Text("lc.settings.hideCollapsedDock".loc)
                 }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("lc.appBanner.multitask".loc)
         .navigationBarTitleDisplayMode(.inline)
     }

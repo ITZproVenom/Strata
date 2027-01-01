@@ -16,12 +16,148 @@ extension Notification.Name {
     static let strataOpenAppManagement = Notification.Name("StrataOpenAppManagement")
 }
 
+// MARK: - Settings glass design language
+
+/// Scoped to the built-in Settings cover. Other screens and guest apps retain their
+/// own backgrounds, list styles, and appearance.
+private struct StrataSettingsGlassKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var strataSettingsGlassEnabled: Bool {
+        get { self[StrataSettingsGlassKey.self] }
+        set { self[StrataSettingsGlassKey.self] = newValue }
+    }
+}
+
+private struct StrataSettingsBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack {
+            Color(uiColor: .systemGroupedBackground)
+            // A stationary, low-cost field for the glass to refract. No animated
+            // blur, wallpaper access, overlays above controls, or underlying guest UI.
+            if !reduceTransparency && contrast != .increased {
+                LinearGradient(colors: scheme == .dark
+                    ? [Color(red: 0.035, green: 0.055, blue: 0.11), Color(red: 0.065, green: 0.10, blue: 0.16), Color(red: 0.025, green: 0.055, blue: 0.09)]
+                    : [Color(red: 0.89, green: 0.94, blue: 1), Color(red: 0.96, green: 0.97, blue: 1), Color(red: 0.87, green: 0.97, blue: 0.96)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(colors: [Color.cyan.opacity(scheme == .dark ? 0.19 : 0.24), .clear],
+                               center: .topTrailing, startRadius: 12, endRadius: 380)
+                RadialGradient(colors: [Color.indigo.opacity(scheme == .dark ? 0.28 : 0.15), .clear],
+                               center: .bottomLeading, startRadius: 18, endRadius: 430)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct StrataSettingsPageStyle: ViewModifier {
+    @Environment(\.strataSettingsGlassEnabled) private var scoped
+    var force: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if scoped || force {
+            if #available(iOS 16.0, *) {
+                content.scrollContentBackground(.hidden)
+                    .background { StrataSettingsBackdrop() }
+            } else {
+                content.background { StrataSettingsBackdrop() }
+            }
+        } else { content }
+    }
+}
+
+/// Grouped native list rows keep their usual separators, swipe actions and controls.
+/// A translucent fill lets the page's color field show through while preserving text
+/// contrast. The shared fill is cheap even for long lists of app IDs.
+private struct StrataSettingsRowFill: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var body: some View {
+        if reduceTransparency || contrast == .increased {
+            Color(uiColor: .secondarySystemGroupedBackground)
+        } else {
+            Color(uiColor: .secondarySystemGroupedBackground).opacity(scheme == .dark ? 0.64 : 0.72)
+        }
+    }
+}
+
+private struct StrataSettingsGlassRows: ViewModifier {
+    @Environment(\.strataSettingsGlassEnabled) private var scoped
+    @ViewBuilder func body(content: Content) -> some View {
+        if scoped {
+            content.listRowBackground(StrataSettingsRowFill())
+        } else { content }
+    }
+}
+
+/// Real Liquid Glass on modern iOS, a legible material surface on older releases.
+/// Only prominent cards/actual controls receive the relatively expensive effect.
+private struct StrataSettingsGlassSurface: ViewModifier {
+    let radius: CGFloat
+    let interactive: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        if reduceTransparency || contrast == .increased {
+            content.background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+                .overlay { shape.strokeBorder(Color.primary.opacity(0.17), lineWidth: 1).allowsHitTesting(false) }
+        } else if #available(iOS 26.0, *) {
+            content.glassEffect(.clear.interactive(interactive && !reduceMotion), in: shape)
+        } else {
+            content.background(.regularMaterial, in: shape)
+                .overlay {
+                    shape.strokeBorder(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.28 : 0.85), .white.opacity(0.08), Color.primary.opacity(0.08)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                }
+        }
+    }
+}
+
+extension View {
+    /// Wrap page roots and nested native lists/forms; the environment confines the
+    /// effect to settings. The Apple Account page also opts in from its other entry points.
+    func strataSettingsGlassPage(force: Bool = false) -> some View {
+        modifier(StrataSettingsPageStyle(force: force))
+    }
+    func strataSettingsGlassRows() -> some View { modifier(StrataSettingsGlassRows()) }
+    func strataSettingsGlassSurface(radius: CGFloat = 22, interactive: Bool = false) -> some View {
+        modifier(StrataSettingsGlassSurface(radius: radius, interactive: interactive))
+    }
+}
+
+struct StrataSettingsSectionTitle: View {
+    let title: String
+    let symbol: String
+    init(_ title: String, symbol: String) { self.title = title; self.symbol = symbol }
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
 /// One place for every Strata setting: quick tiles (the same ones as the iOS Home tools page), search,
 /// and grouped sections that open the existing settings screens.
 struct StrataSettingsApp: View {
     let openInterface: () -> Void
     let close: () -> Void
     @EnvironmentObject private var sharedModel: SharedModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var errorInfo: String?
     @AppStorage(LiveBoardSharedCategories.enabledKey, store: LCUtils.appGroupUserDefault) private var universalCategories = true
@@ -89,15 +225,17 @@ struct StrataSettingsApp: View {
     @State private var path: [String] = []
 
     var body: some View {
-        if #available(iOS 16.0, *) {
-            // Value-based navigation: every row pushes its own destination reliably
-            // (NavigationView links in a long List could highlight without opening).
-            NavigationStack(path: $path) {
-                content.navigationDestination(for: String.self) { id in destination(id) }
+        Group {
+            if #available(iOS 16.0, *) {
+                // Value-based navigation: every row pushes its own destination reliably
+                // (NavigationView links in a long List could highlight without opening).
+                NavigationStack(path: $path) {
+                    content.navigationDestination(for: String.self) { id in destination(id) }
+                }
+            } else {
+                NavigationView { content }.navigationViewStyle(.stack)
             }
-        } else {
-            NavigationView { content }.navigationViewStyle(.stack)
-        }
+        }.environment(\.strataSettingsGlassEnabled, true)
     }
 
     private var content: some View {
@@ -108,63 +246,122 @@ struct StrataSettingsApp: View {
             Section {
                 if #available(iOS 16.0, *) {
                     Button { open("account") } label: {
-                        HStack { StrataAccountCard(); Spacer(minLength: 8); Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary) }.contentShape(Rectangle())
+                        accountHero
                     }.buttonStyle(.plain).accessibilityIdentifier("settings.account")
                 } else {
-                    NavigationLink { destination("account") } label: { StrataAccountCard() }.accessibilityIdentifier("settings.account")
+                    NavigationLink { destination("account") } label: { accountHero }
+                        .buttonStyle(.plain).accessibilityIdentifier("settings.account")
                 }
-                link("update")
-                HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Search settings", text: $query).autocapitalization(.none).disableAutocorrection(true).submitLabel(.search).accessibilityIdentifier("settings.search") }
             }
+            .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    TextField("Search settings", text: $query).autocapitalization(.none).disableAutocorrection(true).submitLabel(.search).accessibilityIdentifier("settings.search")
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Clear search")
+                        .accessibilityIdentifier("settings.search.clear")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 52)
+                .strataSettingsGlassSurface(radius: 18)
+            }
+            .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
+            Section { link("update") }.strataSettingsGlassRows()
             if query.isEmpty { mainSections } else {
-                Section("Results") {
+                Section {
                     ForEach(matches) { entry in link(entry.id) }
                     if matches.isEmpty { Text("No settings match “\(query)”.").foregroundStyle(.secondary) }
-                }
+                } header: { StrataSettingsSectionTitle("Results", symbol: "magnifyingglass") }
+                .strataSettingsGlassRows()
             }
         }
+        .listStyle(.insetGrouped)
+        .strataSettingsGlassPage()
         .navigationTitle("Settings")
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { close() }.accessibilityIdentifier("settings.done") } }
         .alert("Launch", isPresented: Binding(get: { errorInfo != nil }, set: { if !$0 { errorInfo = nil } })) { Button("OK") { errorInfo = nil } } message: { Text(errorInfo ?? "") }
     }
 
+    private var accountHero: some View {
+        HStack(alignment: .center, spacing: 12) {
+            StrataAccountCard()
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
+        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .strataSettingsGlassSurface(radius: 26, interactive: true)
+    }
+
     @ViewBuilder private var mainSections: some View {
         Section {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 260), spacing: 10)], spacing: 10) {
-                ForEach(quickTiles) { entry in tile(entry) }
+            Group {
+                if #available(iOS 26.0, *), !reduceMotion {
+                    // One native container renders all eight glass tiles together.
+                    // Spacing below the grid gap keeps the resting shapes distinct.
+                    GlassEffectContainer(spacing: 6) { quickGrid }
+                } else {
+                    quickGrid
+                }
             }
-            .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-        } header: { Text("Quick Settings") }
-        Section("Interface") {
+            .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
+        } header: { StrataSettingsSectionTitle("Quick Settings", symbol: "slider.horizontal.3") }
+        Section {
             actionRow("Choose Interface", symbol: "square.grid.3x3.fill", tint: .indigo, id: "settings.interface") { close(); openInterface() }
             Toggle(isOn: Binding(get: { universalCategories }, set: { LiveBoardSharedCategories.setEnabled($0); universalCategories = $0 })) { row("Same categories everywhere", symbol: "tag.fill", tint: .orange) }
             Toggle(isOn: $sounds) { row("Navigation sounds", symbol: "speaker.wave.2.fill", tint: .pink) }
             link("switcher"); link("artwork"); link("display")
-        }
-        Section("Apps") {
+        } header: { StrataSettingsSectionTitle("Interface", symbol: "square.grid.2x2") }
+        .strataSettingsGlassRows()
+        Section {
             actionRow("Manage Apps", symbol: "square.stack.3d.up", tint: .blue, id: "settings.manage") { openManagement() }
             link("addons"); link("forge"); link("homeapps"); link("iphone"); link("extensions"); link("sources"); link("tweaks")
-        }
+        } header: { StrataSettingsSectionTitle("Apps", symbol: "app.badge") }
+        .strataSettingsGlassRows()
         Section {
             Toggle(isOn: $seamlessSwitching) { row("Seamless app switching", symbol: "rectangle.stack.fill", tint: .indigo) }
-        } header: { Text("Multitasking") } footer: { Text("Each app runs in its own process, full screen. Switching returns to it where you left it instead of restarting it. Turn off for apps that misbehave; HostJIT, Classic Mode and Request Game Mode always run inside Strata.") }
+        } header: { StrataSettingsSectionTitle("Multitasking", symbol: "rectangle.stack") } footer: { Text("Each app runs in its own process, full screen. Switching returns to it where you left it instead of restarting it. Turn off for apps that misbehave; HostJIT, Classic Mode and Request Game Mode always run inside Strata.") }
+        .strataSettingsGlassRows()
         Section {
             Toggle(isOn: $keepGuestAlive) { row("Keep running app alive", symbol: "moon.zzz.fill", tint: .teal) }
             Toggle(isOn: $resumeAfterSystemClose) { row("Reopen app after iOS closes it", symbol: "arrow.uturn.backward.circle.fill", tint: .green) }
-        } header: { Text("Background") } footer: { Text("Keep alive plays silent audio while you're in another app so the game isn't suspended. Music and video apps keep their own audio, so their Lock Screen and Dynamic Island controls stay. Uses more battery.") }
+        } header: { StrataSettingsSectionTitle("Background", symbol: "moon") } footer: { Text("Keep alive plays silent audio while you're in another app so the game isn't suspended. Music and video apps keep their own audio, so their Lock Screen and Dynamic Island controls stay. Uses more battery.") }
+        .strataSettingsGlassRows()
         Section {
             link("jit"); link("memory")
             Toggle(isOn: Binding(get: { memoryOverlay }, set: { memoryOverlay = $0; StrataMemoryOverlay.shared.apply() })) { row("Memory overlay", symbol: "gauge.with.needle", tint: .green) }
             link("framegen"); link("storage")
-        } header: { Text("Performance") } footer: { Text("The overlay shows memory used and the limit for Strata, each app and each helper (RAM donor) process, with peaks.") }
-        Section("System") {
+        } header: { StrataSettingsSectionTitle("Performance", symbol: "speedometer") } footer: { Text("The overlay shows memory used and the limit for Strata, each app and each helper (RAM donor) process, with peaks.") }
+        .strataSettingsGlassRows()
+        Section {
             link("pairing"); link("runtime"); link("refresh"); link("identity"); link("advanced")
             actionRow("Run Setup Again", symbol: "sparkles", tint: .pink, id: "settings.welcome") { close(); NotificationCenter.default.post(name: .strataOpenWelcome, object: nil) }
-        }
-        Section("About") {
+        } header: { StrataSettingsSectionTitle("System", symbol: "gearshape") }
+        .strataSettingsGlassRows()
+        Section {
             link("about")
             valueRow("Version", StrataVersion.full)
             valueRow("Runtime", "LiveContainer nightly 9d6ea09")
+        } header: { StrataSettingsSectionTitle("About", symbol: "info.circle") }
+        .strataSettingsGlassRows()
+    }
+
+    private var quickGrid: some View {
+        LazyVGrid(columns: dynamicTypeSize.isAccessibilitySize
+                  ? [GridItem(.flexible())]
+                  : [GridItem(.adaptive(minimum: 140, maximum: 260), spacing: 12)], spacing: 12) {
+            ForEach(quickTiles) { entry in tile(entry) }
         }
     }
 
@@ -182,7 +379,7 @@ struct StrataSettingsApp: View {
             if #available(iOS 16.0, *) {
                 actionRow(entry.title, symbol: entry.symbol, tint: entry.tint, id: "settings.row." + id, chevron: true) { open(id) }
             } else {
-                NavigationLink { entry.destination().navigationTitle(entry.title) } label: { row(entry.title, symbol: entry.symbol, tint: entry.tint) }
+                NavigationLink { destination(entry.id) } label: { row(entry.title, symbol: entry.symbol, tint: entry.tint) }
                     .accessibilityIdentifier("settings.row." + id)
             }
         }
@@ -194,36 +391,55 @@ struct StrataSettingsApp: View {
                 row(title, symbol: symbol, tint: tint)
                 Spacer(minLength: 8)
                 if chevron { Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary) }
-            }.contentShape(Rectangle())
+            }.strataActionTarget()
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(id)
     }
     private func valueRow(_ title: String, _ value: String) -> some View {
-        HStack { Text(title); Spacer(minLength: 12); Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing) }
+        HStack(alignment: .firstTextBaseline) { Text(title); Spacer(minLength: 12); Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing) }.frame(minHeight: 44)
     }
     private func row(_ title: String, symbol: String, tint: Color) -> some View {
         HStack(spacing: 12) {
             Image(systemName: symbol).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                .frame(width: 29, height: 29).background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            Text(title).foregroundStyle(.primary)
+                .frame(width: 32, height: 32)
+                .background(LinearGradient(colors: [tint.opacity(0.85), tint], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.22), lineWidth: 0.6).allowsHitTesting(false) }
+                .accessibilityHidden(true)
+            Text(title).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(minHeight: 44)
+    }
+
+    @ViewBuilder private func tile(_ entry: Entry) -> some View {
+        if #available(iOS 16.0, *) {
+            Button { open(entry.id) } label: { tileLabel(entry) }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings.tile." + entry.id)
+        } else {
+            NavigationLink { destination(entry.id) } label: { tileLabel(entry) }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings.tile." + entry.id)
         }
     }
-    private func tile(_ entry: Entry) -> some View {
-        Button {
-            if #available(iOS 16.0, *) { open(entry.id) }
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                Image(systemName: entry.symbol).font(.system(size: 18, weight: .semibold)).foregroundStyle(.white)
-                    .frame(width: 36, height: 36).background(entry.tint, in: Circle())
-                Text(entry.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.75)
+
+    private func tileLabel(_ entry: Entry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: entry.symbol).font(.system(size: 19, weight: .semibold)).foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(LinearGradient(colors: [entry.tint.opacity(0.82), entry.tint], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .accessibilityHidden(true)
+                Spacer(minLength: 2)
+                Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            Text(entry.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("settings.tile." + entry.id)
+        .frame(maxWidth: .infinity, minHeight: 90, alignment: .topLeading)
+        .padding(14)
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .strataSettingsGlassSurface(radius: 22, interactive: true)
     }
 }
 
@@ -244,18 +460,27 @@ private struct StrataAccountCard: View {
         return ("Signed until " + expires.formatted(date: .abbreviated, time: .shortened), left < 86_400)
     }
     var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: name == nil ? "person.crop.circle.badge.plus" : "person.crop.circle.fill").resizable().scaledToFit()
-                .symbolRenderingMode(.hierarchical).foregroundStyle(.tint).frame(width: 56, height: 56).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(name ?? "Sign in to Strata").font(.title3.weight(.semibold)).foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.7)
-                Text(name == nil ? "Use your Apple ID to sign apps, refresh and update" : "Apple Account & Signing").font(.subheadline).foregroundStyle(.secondary)
-                Text(signing.text).font(.footnote).foregroundStyle(signing.warn ? Color.orange : Color.secondary)
-                Text("Strata " + StrataVersion.display + (StrataVersion.channel.map { " · " + $0 } ?? "")).font(.footnote).foregroundStyle(.secondary)
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: name == nil ? "person.crop.circle.badge.plus" : "person.crop.circle.fill")
+                .font(.system(size: 34, weight: .medium))
+                .symbolRenderingMode(.hierarchical).foregroundStyle(.primary)
+                .frame(width: 58, height: 58)
+                .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("APPLE ACCOUNT").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(name ?? "Sign in to Strata").font(.title3.weight(.semibold)).foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(name == nil ? "Use your Apple ID to sign apps, refresh and update" : "Apple Account & Signing")
+                    .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Label(signing.text, systemImage: signing.warn ? "exclamationmark.circle" : "checkmark.shield")
+                    .font(.footnote.weight(.medium)).foregroundStyle(signing.warn ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Strata " + StrataVersion.display + (StrataVersion.channel.map { " · " + $0 } ?? "")).font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("settings.version")
             }
         }
-        .padding(.vertical, 4)
         .onAppear { reload() }
         .onChange(of: account.signedIn) { _ in reload() }
     }

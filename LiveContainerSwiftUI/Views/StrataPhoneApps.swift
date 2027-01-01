@@ -141,6 +141,7 @@ struct StrataPhoneAppsView: View {
     private var visibleEntries: [StrataPhoneAppEntry] { store.entries.filter { addedQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(addedQuery) } }
     var body: some View {
         List {
+            Group {
             Section {
                 HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Added app name", text: $addedQuery).autocapitalization(.none).disableAutocorrection(true).submitLabel(.search) }
             }
@@ -158,7 +159,8 @@ struct StrataPhoneAppsView: View {
                 }.onDelete { offsets in let ids = offsets.map { visibleEntries[$0].id }; ids.forEach(store.remove) }
             }
             Section { Text("Only apps you select are added. Removing an entry never uninstalls the iPhone app. Advanced URL and Shortcut entries remain available for apps that cannot open directly.").font(.footnote) }
-        }.navigationTitle("iPhone Apps")
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle("iPhone Apps")
         .onAppear { store.reloadIcons() }
 
         .onSubmit { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
@@ -175,6 +177,7 @@ private struct StrataPhoneAppEditor: View {
     @State private var error: String?
     var body: some View {
         Form {
+            Group {
             Section("Launcher entry") {
                 TextField("App name", text: $entry.name)
                 if entry.bundleIdentifier == nil {
@@ -188,7 +191,8 @@ private struct StrataPhoneAppEditor: View {
                 }.accessibilityIdentifier("phoneApp.save")
             }
             if let error { Text(error).foregroundStyle(.red) }
-        }.navigationTitle(entry.name.isEmpty ? "Add iPhone App" : entry.name)
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage().navigationTitle(entry.name.isEmpty ? "Add iPhone App" : entry.name)
         .sheet(isPresented: $choosingImage) { LiveBoardWallpaperPicker { image in self.image = image; choosingImage = false } }
     }
 }

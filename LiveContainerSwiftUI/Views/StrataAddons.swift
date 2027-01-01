@@ -322,6 +322,7 @@ struct StrataAddonsView: View {
     @ObservedObject private var sharedModel = DataManager.shared.model
     var body: some View {
         List {
+            Group {
             Section {
                 Text("Addons add tools to Strata. Each one comes from its publisher's GitHub release, is checked against the release's SHA-256, signed with your certificate and runs inside Strata like a built-in app.")
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -334,7 +335,8 @@ struct StrataAddonsView: View {
             if !available.isEmpty {
                 Section("Available") { ForEach(available) { row($0) } }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("Addons")
         .task { await manager.checkForUpdates() }
         .refreshable { await manager.checkForUpdates() }
@@ -402,6 +404,7 @@ struct StrataAddonDetailView: View {
     private var busy: Bool { switch manager.phase[addon.id] ?? .idle { case .idle, .checking: return false; default: return true } }
     var body: some View {
         List {
+            Group {
             Section {
                 HStack(spacing: 14) {
                     StrataAddonIcon(addon: addon, size: 72)
@@ -433,7 +436,8 @@ struct StrataAddonDetailView: View {
                 }
                 Link(destination: addon.sourceURL) { Label("Publisher's page", systemImage: "arrow.up.right.square") }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle(addon.name).navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Remove \(addon.name)?", isPresented: $confirmRemove, titleVisibility: .visible) {
             Button("Remove, keep its data") { manager.remove(addon, deleteData: false) }

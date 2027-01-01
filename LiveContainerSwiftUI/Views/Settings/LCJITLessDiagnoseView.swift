@@ -23,6 +23,7 @@ struct LCEntitlementView : View {
     var body: some View {
         if loaded {
             Form {
+                Group {
                 Section {
                     if !isLiveProcess {
                         HStack {
@@ -80,7 +81,8 @@ struct LCEntitlementView : View {
                     Text(entitlementContent)
                         .font(.system(.subheadline, design: .monospaced))
                 }
-            }
+                }.strataSettingsGlassRows()
+            }.strataSettingsGlassPage()
             .navigationTitle(isLiveProcess ? "LiveProcess Entitlements" : "LiveContainer Entitlements")
             .navigationBarTitleDisplayMode(.inline)
         } else {
@@ -187,6 +189,7 @@ struct LCJITLessDiagnoseView : View {
     var body: some View {
         if loaded {
             Form {
+                Group {
                 Section {
                     HStack {
                         Text("lc.jitlessDiag.bundleId".loc)
@@ -316,7 +319,8 @@ struct LCJITLessDiagnoseView : View {
                     }
                 }
 
-            }
+                }.strataSettingsGlassRows()
+            }.strataSettingsGlassPage()
             .navigationTitle("lc.settings.jitlessDiagnose".loc)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

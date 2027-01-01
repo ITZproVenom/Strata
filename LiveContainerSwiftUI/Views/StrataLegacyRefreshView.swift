@@ -159,6 +159,7 @@ struct StrataLegacyRefreshView: View {
 
     var body: some View {
         Form {
+            Group {
             Section {
                 Text("Find installed apps with a compatible development profile. This only reads the paired iPhone. Nothing is added or refreshed until you choose it.")
                     .font(.footnote)
@@ -224,7 +225,8 @@ struct StrataLegacyRefreshView: View {
                 Text("Optional profile-only compatibility (unverified)")
             }
             if !message.isEmpty { Section { Text(message).font(.footnote).textSelection(.enabled) } }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .navigationTitle("Import previous apps")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Add selected apps to refresh?", isPresented: $confirming, titleVisibility: .visible) {

@@ -550,15 +550,17 @@ struct StrataSignInSection: View {
     var body: some View {
         Section {
             TextField("Apple ID", text: $account.appleID).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.emailAddress).textContentType(.username)
+                .frame(minHeight: 44)
                 .accessibilityIdentifier("account.appleID")
             SecureField("Password", text: $account.password).textContentType(.password).submitLabel(.go).onSubmit { account.signIn() }
+                .frame(minHeight: 44)
                 .accessibilityIdentifier("account.password")
             Toggle("Stay signed in for refreshes", isOn: $staySignedIn)
                 .disabled(!account.canBeginAccountAction || refresh.isRequestActive)
                 .accessibilityIdentifier("account.staySignedIn")
                 .onChange(of: staySignedIn) { on in if !on { StrataSavedSession.forget() } }
             Button { account.signIn() } label: {
-                HStack { Text("Sign In"); if account.busy { Spacer(); ProgressView() } }.strataActionTarget()
+                HStack { Label("Sign In", systemImage: "person.crop.circle.badge.checkmark"); if account.busy { Spacer(); ProgressView() } }.strataActionTarget()
             }
                 .buttonStyle(.borderless)
                 .disabled(!account.canBeginAccountAction || refresh.isRequestActive || account.appleID.isEmpty || account.password.isEmpty).accessibilityIdentifier("account.signIn")
@@ -567,6 +569,7 @@ struct StrataSignInSection: View {
         } header: { Text("Apple Account") } footer: {
             Text("Use the Apple ID Strata was installed with. Your password goes only to Apple and isn't stored. Staying signed in keeps Apple's session token in this iPhone's Keychain, which automatic refresh needs.")
         }
+        .strataSettingsGlassRows()
     }
 }
 extension View {
@@ -593,6 +596,7 @@ private struct StrataVerificationCode: ViewModifier {
 struct StrataAppleAccountView: View {
     @ObservedObject private var account = StrataAppleAccount.shared
     @ObservedObject private var refresh = StrataAutoRefresh.shared
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var confirmRevoke: StrataAppleAccount.CertificateRow?
     private var expiration: Date? { StrataRefreshExpiry.installedExpiry() }
     private let install = StrataInstallSigning.current
@@ -609,11 +613,17 @@ struct StrataAppleAccountView: View {
     }
 
     var body: some View {
+        let expiry = expiration // Read the installed profile once per body update.
         Form {
-            Section("This install") {
+            Section {
+                accountOverview(expiration: expiry)
+            }
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            Section {
                 row("Team", install.teamName.map { "\($0) (\(install.teamID ?? ""))" } ?? "Unknown")
-                row("Signature valid until", expiration.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Unknown")
-                if let expiration {
+                row("Signature valid until", expiry.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Unknown")
+                if let expiration = expiry {
                     let days = Calendar.current.dateComponents([.day], from: Date(), to: expiration).day ?? 0
                     Label(days >= 0 ? "\(days) day\(days == 1 ? "" : "s") left" : "Expired", systemImage: days < 2 ? "exclamationmark.triangle.fill" : "checkmark.seal")
                         .foregroundStyle(days < 2 ? .orange : .green)
@@ -623,7 +633,8 @@ struct StrataAppleAccountView: View {
                     .foregroundStyle(account.guestSerial == nil ? Color.secondary : Color.green)
                 Button { account.useInstalledCertificate() } label: { Label("Use the certificate Strata is installed with", systemImage: "key.fill").strataActionTarget() }
                     .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("account.useInstalled")
-            }
+            } header: { StrataSettingsSectionTitle("This install", symbol: "iphone") }
+            .strataSettingsGlassRows()
             if !account.signedIn {
                 StrataSignInSection()
             } else {
@@ -634,23 +645,36 @@ struct StrataAppleAccountView: View {
                     NavigationLink { StrataAnisetteSettingsView() } label: { row("Sign-in data from", account.route.isEmpty ? "" : StrataAnisette.name(account.route)).strataActionTarget() }
                         .disabled(actionsLocked)
                         .accessibilityIdentifier("account.anisette")
-                    Button { Task { await account.reload() } } label: { Text("Reload").strataActionTarget() }
+                    Button { Task { await account.reload() } } label: { Label("Reload", systemImage: "arrow.clockwise").strataActionTarget() }
                         .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("account.reload")
-                    Button(role: .destructive) { account.signOut() } label: { Text("Sign Out").strataActionTarget() }
+                    Button(role: .destructive) { account.signOut() } label: { Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right").strataActionTarget() }
                         .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("account.signOut")
-                } header: { Text("Apple Account") } footer: {
+                } header: { StrataSettingsSectionTitle("Apple Account", symbol: "person.crop.circle") } footer: {
                     if account.route != StrataOnDeviceAnisette.route, StrataAnisette.onDevice { Text("This sign-in still depends on a server. Sign out and in again to use data made on this iPhone.") }
                 }
+                .strataSettingsGlassRows()
                 Section {
                     ForEach(account.certificates) { cert in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(cert.machine.isEmpty ? cert.name : cert.machine).font(.headline)
-                                if install.certificateSerials.contains(cert.serial) { badge("Strata", .blue) }
-                                if cert.serial == account.guestSerial { badge("Signs added apps", .green) }
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: "checkmark.seal")
+                                    .font(.system(size: 18, weight: .semibold)).foregroundStyle(.secondary)
+                                    .frame(width: 36, height: 36)
+                                    .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(cert.machine.isEmpty ? cert.name : cert.machine).font(.headline)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(cert.name).font(.caption).foregroundStyle(.secondary)
+                                    if let expires = cert.expires {
+                                        Text("Expires " + expires.formatted(date: .abbreviated, time: .omitted))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    // Vertical badges wrap cleanly at accessibility text sizes.
+                                    if install.certificateSerials.contains(cert.serial) { badge("Strata", .blue) }
+                                    if cert.serial == account.guestSerial { badge("Signs added apps", .green) }
+                                }
                             }
-                            Text(cert.name).font(.caption).foregroundStyle(.secondary)
-                            if let expires = cert.expires { Text("Expires " + expires.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary) }
                             if !install.certificateSerials.contains(cert.serial) {
                                 Button { confirmRevoke = cert } label: {
                                     Text("Review revocation…").font(.footnote).strataActionTarget()
@@ -659,6 +683,7 @@ struct StrataAppleAccountView: View {
                                 .accessibilityIdentifier("account.reviewRevocation")
                             }
                         }
+                        .padding(.vertical, 4)
                         .swipeActions(allowsFullSwipe: false) {
                             if !actionsLocked && !install.certificateSerials.contains(cert.serial) {
                                 Button("Revoke", role: .destructive) { confirmRevoke = cert }
@@ -668,18 +693,21 @@ struct StrataAppleAccountView: View {
                     Button { account.createCertificate() } label: { Label("Create a certificate", systemImage: "plus.circle").strataActionTarget() }
                         .buttonStyle(.borderless).disabled(actionsLocked)
                         .accessibilityIdentifier("account.createCertificate")
-                } header: { Text("Development certificates") } footer: {
+                } header: { StrataSettingsSectionTitle("Development certificates", symbol: "checkmark.seal") } footer: {
                     Text("Tap Review revocation or swipe to review a certificate you no longer use (free accounts have a small limit). The one marked Strata signs Strata itself and can't be revoked here. You only need to create one if a refresh asks for it, or to sign added apps when no certificate is ready.")
                 }
-                Section("App IDs") {
+                .strataSettingsGlassRows()
+                Section {
                     ForEach(account.appIDs, id: \.identifier) { id in
-                        VStack(alignment: .leading) {
-                            Text(id.name)
-                            Text(id.bundleIdentifier).font(.caption).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(id.name).font(.subheadline.weight(.semibold))
+                            Text(id.bundleIdentifier).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                             if let date = id.expirationDate { Text("Expires " + date.formatted(date: .abbreviated, time: .omitted)).font(.caption2).foregroundStyle(.secondary) }
                         }
                     }
-                }
+                } header: { StrataSettingsSectionTitle("App IDs", symbol: "app.badge") }
+                .strataSettingsGlassRows()
             }
             Group {
                 Section {
@@ -698,17 +726,26 @@ struct StrataAppleAccountView: View {
                             .buttonStyle(.borderless).accessibilityIdentifier("account.cancelRefresh")
                     }
                     if !account.signedIn { Text("Sign in above first.").font(.footnote).foregroundStyle(.secondary) }
-                } header: { Text("Refresh") } footer: {
+                } header: { StrataSettingsSectionTitle("Refresh", symbol: "arrow.triangle.2.circlepath") } footer: {
                     Text("Gets new 7-day profiles from Apple and installs them through \(StrataVPN.name), so connect it first. It takes seconds and keeps all your apps and data. If the certificate changed, Strata signs itself again instead and closes when iOS replaces it; open it again.")
                 }
+                .strataSettingsGlassRows()
             }
-            if account.busy { Section { ProgressView() } }
-            if !account.refreshing && !account.status.isEmpty { Section { Text(account.status).font(.footnote).textSelection(.enabled) } }
+            if account.busy { Section { ProgressView() }.strataSettingsGlassRows() }
+            if !account.refreshing && !account.status.isEmpty {
+                Section {
+                    Text(account.status).font(.footnote).textSelection(.enabled)
+                } header: { StrataSettingsSectionTitle("Status", symbol: "info.circle") }
+                .strataSettingsGlassRows()
+            }
             Section {
                 NavigationLink { StrataPairingView() } label: { Label("Pairing file", systemImage: "link.badge.plus").strataActionTarget() }
                     .disabled(actionsLocked).accessibilityIdentifier("account.pairing")
-            } footer: { Text("Strata makes its own pairing file on this iPhone (iOS 27 and later) for built-in JIT.") }
+            } header: { StrataSettingsSectionTitle("Device connection", symbol: "link") } footer: { Text("Strata makes its own pairing file on this iPhone (iOS 27 and later) for built-in JIT.") }
+            .strataSettingsGlassRows()
         }
+        .strataSettingsGlassPage(force: true)
+        .environment(\.strataSettingsGlassEnabled, true)
         .navigationTitle("Apple Account & Signing").navigationBarTitleDisplayMode(.inline)
         .onAppear { account.restoreSignIn() }
         .strataVerificationCode()
@@ -718,11 +755,70 @@ struct StrataAppleAccountView: View {
             Button("Cancel", role: .cancel) { confirmRevoke = nil }
         } message: { Text("Apps signed only with \(confirmRevoke?.machine ?? "it") stop opening until they're signed again. This can't be undone.") }
     }
-    private func row(_ title: String, _ value: String) -> some View {
-        HStack { Text(title); Spacer(); Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing) }
+    private func accountOverview(expiration: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: "person.crop.circle.badge.checkmark")
+                    .font(.system(size: 30, weight: .medium))
+                    .symbolRenderingMode(.hierarchical).foregroundStyle(.primary)
+                    .frame(width: 58, height: 58)
+                    .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("SIGNING & SECURITY").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(account.signedIn && !account.teamName.isEmpty ? account.teamName : "Apple Account")
+                        .font(.title3.weight(.semibold)).foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Label(account.signedIn ? "Signed in" : "Sign in to manage signing",
+                          systemImage: account.signedIn ? "checkmark.circle.fill" : "person.crop.circle.badge.plus")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Current signature").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                if let expiration {
+                    let expired = expiration <= Date()
+                    Label(expired ? "Expired" : "Valid until " + expiration.formatted(date: .abbreviated, time: .shortened),
+                          systemImage: expired ? "exclamationmark.triangle.fill" : "checkmark.shield")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                } else {
+                    Label("Expiration unavailable", systemImage: "questionmark.circle")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Label(account.guestSerial == nil ? "No local signing certificate" : "Local signing certificate ready",
+                      systemImage: account.guestSerial == nil ? "key" : "key.fill")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .strataSettingsGlassSurface(radius: 26)
+    }
+
+    @ViewBuilder private func row(_ title: String, _ value: String) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                Text(value).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        } else {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title)
+                Spacer(minLength: 10)
+                Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.frame(minHeight: 44)
+        }
     }
     private func badge(_ text: String, _ color: Color) -> some View {
-        Text(text).font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2).background(color.opacity(0.18), in: Capsule()).foregroundStyle(color)
+        Label(text, systemImage: "checkmark.circle")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.primary).padding(.horizontal, 8).padding(.vertical, 5)
+            .background(color.opacity(0.14), in: Capsule())
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -801,6 +897,7 @@ struct StrataPairingView: View {
     @State private var importing = false
     var body: some View {
         Form {
+            Group {
             Section {
                 if pairing.running {
                     HStack(spacing: 10) { ProgressView(); Text(pairing.pin == nil ? "Waiting for you in the Settings app" : "Type this code in the Settings app") }
@@ -820,7 +917,8 @@ struct StrataPairingView: View {
             } footer: {
                 Text("Strata shows up as a computer in Settings › Privacy & Security › Developer Mode (Developer Mode must be on). Pick \"Pair with Strata\" and type the code. Strata saves the pairing file for built-in JIT. Allow Local Network if iOS asks. Uses idevice's pairing support, like AirCard and StikPair.\n\nPairing on the device needs iOS 27. On older versions, or if you already have one, import a remote pairing file made for this device on a computer.")
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .propertyList]) { result in
             do {
                 try LiveBoardBuiltInJIT.importPairing(try result.get())

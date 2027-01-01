@@ -228,6 +228,7 @@ struct StrataExternalDisplaySettings: View {
     @ObservedObject private var display = StrataExternalDisplay.shared
     var body: some View {
         Form {
+            Group {
             Section {
                 Toggle("Use the whole display", isOn: Binding(get: { display.enabled }, set: { display.enabled = $0 })).disabled(!StrataExternalDisplay.supported).accessibilityIdentifier("display.enabled")
                 HStack { Text("Status"); Spacer(); Text(display.connected ? "Connected · \(display.screenText)" : "No display connected").foregroundStyle(.secondary) }
@@ -246,7 +247,8 @@ struct StrataExternalDisplaySettings: View {
                     }.pickerStyle(.inline).labelsHidden().accessibilityIdentifier("display.memory")
                 } header: { Text("Open apps") } footer: { Text("Beside Strata is the standard way and suits most apps. If a heavy game closes because it runs out of memory, try With Full Memory: the game replaces Strata while it runs. With Seamless App Switching on, or in a multitasking window, apps always run beside Strata.") }
             }
-        }
+            }.strataSettingsGlassRows()
+        }.strataSettingsGlassPage()
     }
 }
 
