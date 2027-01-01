@@ -20,6 +20,13 @@ enum StrataProfileRenewalPolicy {
             && candidate.timeIntervalSince(baseline) > 60
     }
 
+    /// A returned portal ID belongs to the requested App ID only if its enclosed
+    /// profile agrees with both the selected team and the requested bundle ID.
+    static func isExactPortalProfile(bundleID: String, team: String, appID: String, profileTeam: String?) -> Bool {
+        !team.isEmpty && !bundleID.isEmpty && !bundleID.contains("*")
+            && profileTeam == team && appID == team + "." + bundleID
+    }
+
     /// Decide using the *already fetched* profile, before issuing any mutation.
     /// The caller still validates the returned profile against live signing evidence.
     static func needsReplacement(expiry: Date, now: Date, baseline: Date?, force: Bool) -> Bool {

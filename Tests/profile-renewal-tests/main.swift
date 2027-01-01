@@ -22,6 +22,10 @@ func run() {
     func version(_ uuid: String, _ seconds: Double) -> Version {
         Version(uuid: uuid, expiry: now.addingTimeInterval(seconds))
     }
+    expect(Policy.isExactPortalProfile(bundleID: bare, team: "TEST123456", appID: app, profileTeam: "TEST123456"), "exact ownership before using portal ID")
+    for (id, entTeam) in [("TEST123456.example.other", "TEST123456"), ("TEST123456.example.*", "TEST123456"), (app, "OTHER99999"), (app, nil)] as [(String, String?)] {
+        expect(!Policy.isExactPortalProfile(bundleID: bare, team: "TEST123456", appID: id, profileTeam: entTeam), "refuse mutation on wrong or unproven app/team binding")
+    }
     let full = now.addingTimeInterval(7 * 86_400)
     expect(!Policy.needsReplacement(expiry: full, now: now, baseline: nil, force: false), "fresh install: don't replace fresh profile")
     expect(!Policy.needsReplacement(expiry: full, now: now, baseline: full.addingTimeInterval(-61), force: false), "advanced profile: one request only")

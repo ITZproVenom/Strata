@@ -221,29 +221,47 @@ extension StrataAppleAccount {
     }
     /// Apple keeps handing out the profile it already made, so an older one is deleted there first. That doesn't
     /// touch the profile installed on this iPhone.
-    func freshProfile(_ appIDID: String, always: Bool, baseline: Date? = nil, beforeMutation: () throws -> Void = {}, session: AppleAPISession, team: Team) async throws -> StrataProfile {
+    func freshProfile(_ appIDID: String, bundleID: String, always: Bool, baseline: Date? = nil, beforeMutation: () throws -> Void = {}, session: AppleAPISession, team: Team) async throws -> StrataProfile {
         var always = always, first: (profile: StrataProfile, portalID: String)
+        func boundDownload() async throws -> (profile: StrataProfile, portalID: String) {
+            let result = try await downloadProfile(appIDID, session: session, team: team)
+            guard StrataProfileRenewalPolicy.isExactPortalProfile(bundleID: bundleID, team: team.identifier,
+                appID: result.profile.applicationIdentifier,
+                profileTeam: result.profile.entitlements["com.apple.developer.team-identifier"] as? String) else {
+                throw StrataAddonError("Apple returned a profile for a different or unidentified app or team. It was not used.")
+            }
+            return result
+        }
         do {
-            first = try await downloadProfile(appIDID, session: session, team: team)
+            first = try await boundDownload()
             // Apple knows other devices of this account, but not this one (any more).
-            if !StrataThisDevice.isListed(in: first.profile.devices), try await registerDevice(session: session, team: team) { always = true }
+            if !StrataThisDevice.isListed(in: first.profile.devices), try await registerDevice(beforeMutation: beforeMutation, session: session, team: team) { always = true }
         } catch let error as StrataAddonError where error.text.contains("(8220)") {   // "Your team has no devices"
-            _ = try await registerDevice(session: session, team: team)
-            first = try await downloadProfile(appIDID, session: session, team: team)
+            _ = try await registerDevice(beforeMutation: beforeMutation, session: session, team: team)
+            first = try await boundDownload()
         }
         guard !first.portalID.isEmpty, StrataProfileRenewalPolicy.needsReplacement(expiry: first.profile.expiration, now: Date(), baseline: baseline, force: always) else { return first.profile }
         try Task.checkCancellation()
         try beforeMutation()
         _ = try? await portal("ios/deleteProvisioningProfile", ["provisioningProfileId": first.portalID], session: session, team: team)
-        return try await downloadProfile(appIDID, session: session, team: team).profile
+        try Task.checkCancellation()
+        let replaced = try await boundDownload().profile
+        // One read-only retry for an eventually consistent portal. Never delete twice.
+        if let baseline, !StrataProfileRenewalPolicy.advances(replaced.expiration, over: baseline) {
+            try Task.checkCancellation()
+            return try await boundDownload().profile
+        }
+        return replaced
     }
 
     /// Registers this iPhone on the Apple account, without which Apple makes no profile for it. Returns whether that was new.
-    private func registerDevice(session: AppleAPISession, team: Team) async throws -> Bool {
+    private func registerDevice(beforeMutation: () throws -> Void, session: AppleAPISession, team: Team) async throws -> Bool {
         let plain = { (id: String) in id.filter { $0 != "-" }.lowercased() }
         let listed = Set((try await portal("ios/listDevices", session: session, team: team)["devices"] as? [[String: Any]] ?? []).compactMap { ($0["deviceNumber"] as? String).map(plain) })
         var added = false
         for id in try await StrataThisDevice.identifiers(team: team.identifier) where !listed.contains(plain(id)) {
+            try Task.checkCancellation()
+            try beforeMutation()
             do { _ = try await portal("ios/addDevice", ["deviceNumber": id, "name": UIDevice.current.model + " (Strata)", "DTDK_Platform": "ios"], session: session, team: team); added = true }
             catch let error as StrataAddonError where error.text.contains("(35)") {}   // already registered
         }
@@ -329,7 +347,7 @@ extension StrataAppleAccount {
             let missing = { (profile: StrataProfile) in users.flatMap { profile.missing(signed: $0.entitlements, previous: $0.previous) } }
             let previousExpiry = max(users.map(\.previous.expiration).max() ?? .distantPast,
                                      StrataRefreshExpiry.installedExpiry() ?? .distantPast)
-            var profile = try await freshProfile(id, always: false, baseline: forceRefresh ? previousExpiry : nil, session: session, team: team)
+            var profile = try await freshProfile(id, bundleID: identifier, always: false, baseline: forceRefresh ? previousExpiry : nil, session: session, team: team)
             if forceRefresh {
                 guard profile.expiration > previousExpiry.addingTimeInterval(60) else {
                     throw StrataAddonError("Apple didn't issue a later Strata profile. Nothing was installed.")
@@ -343,7 +361,7 @@ extension StrataAppleAccount {
                     let lacking = profile.missing(signed: user.entitlements, previous: user.previous)
                     if !lacking.isEmpty, try await restore(lacking, signed: user.entitlements, appID: (id, identifier, item["name"] as? String ?? "Strata", groupsOn), session: session, team: team) { restored = true }
                 }
-                if restored { profile = try await freshProfile(id, always: true, session: session, team: team) }
+                if restored { profile = try await freshProfile(id, bundleID: identifier, always: true, session: session, team: team) }
             }
             // Everything below protects an app that opens now from getting a profile it can't open with.
             let still = Set(missing(profile)).sorted()
