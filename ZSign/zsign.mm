@@ -22,6 +22,7 @@
 #include "common/log.h"
 #include "Utils.hpp"
 #include "zsigner.h"
+#include "StrataIdentityExport.h"
 
 // copy, remove and rename back the file to prevent crash due to kernel signature cache
 // see https://developer.apple.com/documentation/security/updating-mac-software
@@ -376,6 +377,18 @@ static NSData *StrataBIOData(BIO *bio) {
     ERR_clear_error();
     PKCS12_free(p12); EVP_PKEY_free(key); BIO_free(keyBIO); X509_free(certificate);
     return result;
+}
+
++ (NSData *)strataExportP12:(NSData *)data sourcePassword:(NSString *)source password:(NSString *)pass {
+    const char *original = source.UTF8String, *next = pass.UTF8String;
+    // Do not silently truncate an embedded NUL when crossing into OpenSSL.
+    if (!original || !next || strlen(original) != [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding]
+        || strlen(next) != [pass lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return nil;
+    unsigned char *der = NULL;
+    int length = StrataRewrapIdentity((const unsigned char *)data.bytes, data.length, original, next, &der);
+    NSData *backup = length > 0 ? [NSData dataWithBytes:der length:(NSUInteger)length] : nil;
+    OPENSSL_free(der);
+    return backup;
 }
 
 // SecPKCS12Import can't decode some AES .p12 variants (errSecDecode) that OpenSSL reads, so installers' files are rewritten.

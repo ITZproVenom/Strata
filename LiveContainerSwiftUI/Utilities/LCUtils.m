@@ -364,6 +364,16 @@
     [self loadStoreFrameworksWithError2:&error];
     return error ? nil : [NSClassFromString(@"ZSigner") strataCertificateRequestNamed:@"Strata"];
 }
++ (NSData *)strataExportActiveIdentity:(NSString *)password {
+    NSDictionary *identity = [LCSharedUtils strataIdentityForUserExport];
+    if (!identity) return nil;
+    NSError *error = nil;
+    [self loadStoreFrameworksWithError2:&error];
+    Class signer = NSClassFromString(@"ZSigner");
+    if (error || ![signer respondsToSelector:@selector(strataExportP12:sourcePassword:password:)]) return nil;
+    return [signer strataExportP12:identity[@"p12"] sourcePassword:identity[@"password"] password:password];
+}
+
 + (NSData *)strataAppleReadableP12:(NSData *)data password:(NSString *)password {
     NSError *error = nil;
     [self loadStoreFrameworksWithError2:&error];

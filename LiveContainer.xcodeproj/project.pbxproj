@@ -1847,7 +1847,7 @@
 				INFOPLIST_KEY_NSBluetoothPeripheralUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSContactsUsageDescription = "The guest app is requesting for this permission.";
-				INFOPLIST_KEY_NSFaceIDUsageDescription = "The guest app is requesting for this permission.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authenticate sensitive actions in Strata, including signing identity export, or authorize an app you open.";
 				INFOPLIST_KEY_NSFallDetectionUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSGKFriendListUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSHealthClinicalHealthRecordsShareUsageDescription = "The guest app is requesting for this permission.";
@@ -1915,7 +1915,7 @@
 				INFOPLIST_KEY_NSBluetoothPeripheralUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSContactsUsageDescription = "The guest app is requesting for this permission.";
-				INFOPLIST_KEY_NSFaceIDUsageDescription = "The guest app is requesting for this permission.";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authenticate sensitive actions in Strata, including signing identity export, or authorize an app you open.";
 				INFOPLIST_KEY_NSFallDetectionUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSGKFriendListUsageDescription = "The guest app is requesting for this permission.";
 				INFOPLIST_KEY_NSHealthClinicalHealthRecordsShareUsageDescription = "The guest app is requesting for this permission.";

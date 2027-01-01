@@ -41,6 +41,7 @@ uint32_t dyld_get_sdk_version(const struct mach_header* mh);
 /// A new key and certificate request (PEM, "key" and "request"), made with the OpenSSL that ZSign uses.
 + (NSDictionary<NSString *, NSData *> *)strataCertificateRequest;
 /// The same identity in the older .p12 encryption Apple's importer reads, or nil when the password is wrong.
++ (nullable NSData *)strataExportActiveIdentity:(nonnull NSString *)password NS_SWIFT_NAME(exportActiveIdentity(password:));
 + (NSData *)strataAppleReadableP12:(NSData *)data password:(NSString *)password;
 /// A .p12 of a certificate and its key, or nil when they don't belong together.
 + (NSData *)strataP12WithCertificate:(NSData *)der privateKey:(NSData *)key password:(NSString *)password;

@@ -623,6 +623,7 @@ struct StrataAppleAccountView: View {
                     .foregroundStyle(account.guestSerial == nil ? Color.secondary : Color.green)
                 Button { account.useInstalledCertificate() } label: { Label("Use the certificate Strata is installed with", systemImage: "key.fill").strataActionTarget() }
                     .buttonStyle(.borderless).disabled(actionsLocked).accessibilityIdentifier("account.useInstalled")
+                StrataCertificateExportLink()
             }
             if !account.signedIn {
                 StrataSignInSection()

@@ -242,11 +242,26 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
     return q;
 }
 + (NSDictionary *)strataSigningIdentity {
+    return [self strataSigningIdentityWithStatus:NULL];
+}
++ (NSDictionary *)strataIdentityForUserExport {
+    OSStatus status = errSecSuccess;
+    NSDictionary *vault = [self strataSigningIdentityWithStatus:&status];
+    if (vault || status != errSecItemNotFound) return vault;
+    NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults ?: NSUserDefaults.standardUserDefaults;
+    NSData *bytes = [defaults objectForKey:@"LCCertificateData"];
+    NSString *pass = [defaults objectForKey:@"LCCertificatePassword"];
+    if (![bytes isKindOfClass:NSData.class] || ![pass isKindOfClass:NSString.class]) return nil;
+    return @{@"p12": bytes, @"password": pass};
+}
++ (NSDictionary *)strataSigningIdentityWithStatus:(OSStatus *)resultStatus {
     NSMutableDictionary *q = [self strataIdentityQuery];
     q[(__bridge id)kSecReturnData] = @YES;
     q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
     CFTypeRef result = NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &result) != errSecSuccess) return nil;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)q, &result);
+    if (resultStatus) *resultStatus = status;
+    if (status != errSecSuccess) return nil;
     NSData *bytes = CFBridgingRelease(result);
     if (![bytes isKindOfClass:NSData.class]) return nil;
     NSDictionary *record = [NSPropertyListSerialization propertyListWithData:bytes options:0 format:nil error:nil];

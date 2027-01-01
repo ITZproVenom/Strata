@@ -30,6 +30,7 @@ struct StrataIdentitySettings: View {
                     if !secured { Button("Move existing identity to Keychain") { adoptExisting() } }
                     Button("Remove signing identity", role: .destructive) { removing = true }
                 } else { Text("No signing identity imported.").foregroundStyle(.secondary) }
+                StrataCertificateExportLink()
                 Button("Import .p12 identity") { selecting = true }
                 Text("Use the identity that signed the executing app. Passwords are kept exactly as entered, including empty passwords and spaces. The vault is not included in guest backups.").font(.caption).foregroundStyle(.secondary)
             }

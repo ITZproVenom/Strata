@@ -6,6 +6,8 @@
 + (NSURL*) appGroupPath;
 + (NSString *)certificatePassword;
 + (NSDictionary *)strataSigningIdentity;
+/// One read of this install's own identity. Only an absent vault permits legacy fallback.
++ (nullable NSDictionary *)strataIdentityForUserExport;
 + (BOOL)strataStoreSigningIdentity:(NSData *)p12 password:(NSString *)password error:(NSError **)error;
 + (BOOL)strataRemoveSigningIdentityWithError:(NSError **)error;
 + (void)strataStopHostJIT;
