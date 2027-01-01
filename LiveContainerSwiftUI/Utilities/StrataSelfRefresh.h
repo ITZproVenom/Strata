@@ -9,7 +9,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, NSString *> *)bundleIdentifiersInApp:(NSURL *)app;
 /// Entitlements in the signatures of Strata and each extension, keyed like bundleIdentifiersInApp:.
 + (NSDictionary<NSString *, NSDictionary *> *)installedEntitlementsInApp:(NSURL *)app;
-/// Whether the bundle at `relative` carries one of these certificates (DER) in its code signature.
+/// The validated signing leaf, not a byte-string or a certificate merely permitted by a profile.
++ (nullable NSData *)installedSigningCertificateForBundle:(NSString *)relative inApp:(NSURL *)app
+    NS_SWIFT_NAME(installedSigningCertificate(bundle:inApp:));
+/// Whether the bundle at `relative` is actually signed with one of these certificate leaves (DER).
 + (BOOL)bundle:(NSString *)relative inApp:(NSURL *)app isSignedWithAnyOf:(NSArray<NSData *> *)certificates;
 /// Copies Strata.app into `directory`/Payload/ and returns the copy.
 + (nullable NSURL *)copyInstalledAppTo:(NSURL *)directory error:(NSError **)error;
@@ -31,10 +34,16 @@ applicationIdentifier:(NSString *)applicationIdentifier work:(NSURL *)work error
 + (BOOL)installProfiles:(NSArray<NSData *> *)profiles uuids:(NSArray<NSString *> *)uuids pairingFile:(NSString *)pairingPath
                 address:(NSString *)address port:(uint16_t)port progress:(void (^)(double fraction, NSString *step))progress error:(NSError **)error;
 /// Read the installed user-app metadata and provisioning profiles for this team only.
-/// Used for opt-in migration; this does not install or remove anything.
-+ (nullable NSDictionary<NSString *, id> *)legacyRefreshInventoryForTeam:(NSString *)team
+/// Passing bundle IDs restricts the per-app inspection to that set. An unknown signer, device or
+/// unreadable bundle never produces a verified record. No profile, certificate or pairing record is written.
++ (nullable NSDictionary<NSString *, id> *)legacyRefreshInventoryForTeam:(NSString *)team only:(nullable NSSet<NSString *> *)identifiers
             pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error
-    NS_SWIFT_NAME(legacyRefreshInventory(team:pairingFile:address:port:));
+    NS_SWIFT_NAME(legacyRefreshInventory(team:only:pairingFile:address:port:));
+/// Device and installed profiles for only Strata's requested signed application identifiers
+/// (including their team prefix). Used for host-only readback; contains no other apps or profiles.
++ (nullable NSDictionary<NSString *, id> *)hostRefreshInventoryForTeam:(NSString *)team identifiers:(NSSet<NSString *> *)identifiers
+            pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error
+    NS_SWIFT_NAME(hostRefreshInventory(team:identifiers:pairingFile:address:port:));
 /// This iPhone's identifier (UDID), which Apple needs to register it. Asks the iPhone itself through the VPN.
 + (nullable NSString *)deviceIdentifierWithPairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error
     NS_SWIFT_NAME(deviceIdentifier(pairingFile:address:port:));

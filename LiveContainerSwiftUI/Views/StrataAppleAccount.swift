@@ -190,6 +190,8 @@ enum StrataAnisette {
 
     private var session: AppleAPISession?
     private var team: Team?
+    /// Identity for matching a prepared refresh without reauthenticating over the network.
+    var refreshTeamID: String? { team?.identifier ?? StrataSavedSession.load()?.teamID }
     private var anisetteDate = Date.distantPast
     private var verification: ((String?) -> Void)?
     /// The route the data in use came from, and whether it is the one the sign-in was made with.
@@ -647,9 +649,7 @@ struct StrataAppleAccountView: View {
             self.stopAdvertising()
             if let data {
                 do {
-                    try StrataPairingRecord.validate(data)
-                    try FileManager.default.createDirectory(at: LiveBoardBuiltInJIT.pairingURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try data.write(to: LiveBoardBuiltInJIT.pairingURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    try LiveBoardBuiltInJIT.savePairing(data)
                     self.hasPairing = true
                     self.phase = "Paired\(device.map { " with \($0)" } ?? ""). Built-in JIT can use it now."
                 } catch { self.phase = error.localizedDescription }

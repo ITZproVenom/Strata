@@ -2,7 +2,11 @@
 #import "idevice.h"
 #import "../../LiveContainer/LCMachOUtils.h"
 #import <dlfcn.h>
+#import <Security/Security.h>
+#import "../../Vendor/StosSign/Sources/StosSign_CodeSign/include/SecCode.h"
+#import "../../Vendor/StosSign/Sources/StosSign_CodeSign/include/SecStaticCode.h"
 #include <arpa/inet.h>
+#include <string.h>
 @import StosSign_CodeSign;
 
 static NSError *StrataRefreshError(NSString *message) {
@@ -15,6 +19,13 @@ static BOOL StrataIdeviceFailed(struct IdeviceFfiError *error, NSString *step, N
     idevice_error_free(error);
     return YES;
 }
+
+static NSDictionary *StrataLiveSignature(NSURL *bundle, NSString *identifier, NSDictionary *entitlements);
+
+@interface StrataSelfRefresh ()
++ (NSDictionary<NSString *, id> *)readRefreshInventoryForTeam:(NSString *)team only:(NSSet<NSString *> *)identifiers hostIDs:(NSSet<NSString *> *)hostIDs
+            pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error;
+@end
 
 @implementation StrataSelfRefresh
 
@@ -58,14 +69,20 @@ static NSURL *StrataExecutable(NSURL *app, NSString *relative) {
     for (NSString *relative in [self bundleIdentifiersInApp:app]) result[relative] = StrataCurrentEntitlements(StrataExecutable(app, relative).path);
     return result;
 }
-+ (BOOL)bundle:(NSString *)relative inApp:(NSURL *)app isSignedWithAnyOf:(NSArray<NSData *> *)certificates {
++ (NSData *)installedSigningCertificateForBundle:(NSString *)relative inApp:(NSURL *)app {
+    // Limit the helper to verified bundle IDs; never inspect a caller-controlled relative path.
+    NSString *identifier = [self bundleIdentifiersInApp:app][relative];
+    if (!identifier.length) return nil;
     NSURL *executable = StrataExecutable(app, relative);
-    NSData *data = executable ? [NSData dataWithContentsOfURL:executable options:NSDataReadingMappedIfSafe error:nil] : nil;
-    for (NSData *certificate in certificates) {
-        // The signature is at the end of the file.
-        if (certificate.length && data && [data rangeOfData:certificate options:NSDataSearchBackwards range:NSMakeRange(0, data.length)].location != NSNotFound) return YES;
-    }
-    return NO;
+    if (!executable) return nil;
+    NSDictionary *entitlements = StrataCurrentEntitlements(executable.path);
+    if (!entitlements.count) return nil;
+    NSURL *bundle = relative.length ? [app URLByAppendingPathComponent:relative] : app;
+    return StrataLiveSignature(bundle, identifier, entitlements)[@"certificate"];
+}
++ (BOOL)bundle:(NSString *)relative inApp:(NSURL *)app isSignedWithAnyOf:(NSArray<NSData *> *)certificates {
+    NSData *actualLeaf = [self installedSigningCertificateForBundle:relative inApp:app];
+    return actualLeaf && [certificates containsObject:actualLeaf];
 }
 
 static BOOL StrataSignBundle(NSURL *bundle, const char *p12Path, const char *password, NSURL *_Nullable profile, NSDictionary *_Nullable wanted, NSError **error) {
@@ -252,20 +269,69 @@ static void StrataInstallProgress(uint64_t progress, void *context) {
     block(MIN(100, progress) / 100.0);
 }
 
-/// Opens a session with this iPhone through the loopback VPN. The caller frees both handles.
+// Refresh uses the existing pairing only. idevice's automatic network pairing
+// fallback can replace the keys in the borrowed record. A refresh must never
+// save those keys or accept a new pairing instead of the explicitly paired one.
+static const char *StrataNoPairSetupPIN(void *context) {
+    *(BOOL *)context = YES;
+    // Returning NULL would make idevice substitute its default PIN ("000000").
+    // There is no verify-only mode in the current FFI, so supply a non-PIN
+    // value and refuse the resulting session even if setup somehow succeeds.
+    return "Interactive pairing required";
+}
+
+static void StrataFreePairingBytes(uint8_t *bytes, uintptr_t length) {
+    if (!bytes) return;
+    volatile uint8_t *cursor = bytes;
+    for (uintptr_t i = 0; i < length; i++) cursor[i] = 0;
+    idevice_data_free(bytes, length);
+}
+
+/// Opens a session with the existing pairing through the loopback VPN.
+/// Callers own the two returned handles only on success.
 static BOOL StrataOpenTunnel(NSString *pairingPath, NSString *address, uint16_t port, struct AdapterHandle **adapter,
                              struct RsdHandshakeHandle **handshake, NSError **error) {
+    *adapter = NULL; *handshake = NULL;
     struct sockaddr_in addr = {0};
     addr.sin_len = sizeof(addr); addr.sin_family = AF_INET; addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, address.UTF8String, &addr.sin_addr) != 1) {
-        if (error) *error = StrataRefreshError([NSString stringWithFormat:@"“%@” isn't a valid device address. Check it in the built-in JIT settings.", address]);
+    if (!port || inet_pton(AF_INET, address.UTF8String, &addr.sin_addr) != 1) {
+        if (error) *error = StrataRefreshError(@"Check the device address and port in built-in JIT settings.");
         return NO;
     }
     struct RpPairingFileHandle *pairing = NULL;
-    if (StrataIdeviceFailed(rp_pairing_file_read(pairingPath.fileSystemRepresentation, &pairing), @"Reading the pairing file", error)) return NO;
-    struct IdeviceFfiError *failure = tunnel_create_rppairing((const idevice_sockaddr *)&addr, sizeof(addr), "Strata", pairing, NULL, NULL, adapter, handshake);
+    struct IdeviceFfiError *failure = rp_pairing_file_read(pairingPath.fileSystemRepresentation, &pairing);
+    if (failure || !pairing) {
+        if (failure) idevice_error_free(failure);
+        if (pairing) rp_pairing_file_free(pairing);
+        if (error) *error = StrataRefreshError(@"The existing pairing couldn't be read. Check Apple Account & Signing → Pairing File.");
+        return NO;
+    }
+
+    // Compare canonical serialized state, not the user's original file format,
+    // and never expose or persist either in-memory key snapshot.
+    uint8_t *before = NULL, *after = NULL;
+    uintptr_t beforeLength = 0, afterLength = 0;
+    BOOL setupRequested = NO, unchanged = NO;
+    failure = rp_pairing_file_to_bytes(pairing, &before, &beforeLength);
+    if (!failure && before && beforeLength) {
+        failure = tunnel_create_rppairing((const idevice_sockaddr *)&addr, sizeof(addr), "Strata", pairing, StrataNoPairSetupPIN, &setupRequested, adapter, handshake);
+        if (!failure && *adapter && *handshake && !setupRequested) {
+            failure = rp_pairing_file_to_bytes(pairing, &after, &afterLength);
+            unchanged = !failure && after && beforeLength == afterLength && memcmp(before, after, beforeLength) == 0;
+        }
+    }
+    // Raw pairing errors may contain sensitive record details. Do not display or log them.
+    if (failure) idevice_error_free(failure);
+    StrataFreePairingBytes(before, beforeLength);
+    StrataFreePairingBytes(after, afterLength);
     rp_pairing_file_free(pairing);
-    return !StrataIdeviceFailed(failure, @"Connecting to this iPhone (is the VPN connected?)", error);
+    if (!unchanged) {
+        if (*handshake) rsd_handshake_free(*handshake);
+        if (*adapter) adapter_free(*adapter);
+        *handshake = NULL; *adapter = NULL;
+        if (error) *error = StrataRefreshError(@"The existing pairing couldn't be verified. Check the VPN, or explicitly pair again in Apple Account & Signing → Pairing File. Your saved pairing hasn't been changed.");
+    }
+    return unchanged;
 }
 
 /// The UUIDs of the provisioning profiles installed on this iPhone, or nil when they can't be read.
@@ -314,62 +380,196 @@ static NSDictionary *StrataAppPlist(plist_t node) {
     return [value isKindOfClass:NSDictionary.class] ? value : nil;
 }
 
-+ (NSDictionary<NSString *, id> *)legacyRefreshInventoryForTeam:(NSString *)team
+// Read only a path reported by installation_proxy in the same iOS bundle store as
+// this process. Never follow a user-supplied path, mount another filesystem or
+// try alternate services if ordinary sandbox access is denied.
+static NSURL *StrataInstalledBundleURL(id path) {
+    if (![path isKindOfClass:NSString.class] || ![path isAbsolutePath]) return nil;
+    NSArray *parts = [path pathComponents];
+    if ([parts containsObject:@".."] || [parts containsObject:@"."]) return nil;
+    NSURL *bundle = [NSURL fileURLWithPath:path isDirectory:YES].URLByResolvingSymlinksInPath;
+    NSURL *ours = NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath;
+    NSURL *parent = bundle.URLByDeletingLastPathComponent;
+    if (![bundle.pathExtension.lowercaseString isEqualToString:@"app"] ||
+        ![[NSUUID alloc] initWithUUIDString:parent.lastPathComponent] ||
+        ![parent.URLByDeletingLastPathComponent.path isEqualToString:ours.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent.path])
+        return nil;
+    return bundle;
+}
+
+// A sibling profile prefix does not prove or disprove the existence of an
+// extension. Enumerate the actual installation, including hidden directories;
+// failure or any unknown layout means no profile-only import for this app.
+static BOOL StrataStandaloneBundle(NSURL *bundle) {
+    NSArray *keys = @[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey, NSURLIsRegularFileKey];
+    NSMutableArray<NSURL *> *pending = [NSMutableArray arrayWithObject:bundle];
+    NSUInteger visited = 0;
+    while (pending.count) {
+        NSURL *folder = pending.lastObject;
+        [pending removeLastObject];
+        NSArray *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder includingPropertiesForKeys:keys options:0 error:nil];
+        if (!items) return NO;
+        for (NSURL *item in items) {
+            if (++visited > 30000) return NO;
+            NSDictionary *v = [item resourceValuesForKeys:keys error:nil];
+            if (!v[NSURLIsSymbolicLinkKey] || [v[NSURLIsSymbolicLinkKey] boolValue] ||
+                !v[NSURLIsDirectoryKey] || !v[NSURLIsRegularFileKey]) return NO;
+            if ([item.lastPathComponent.lowercaseString isEqualToString:@"embedded.mobileprovision"] && ![folder isEqual:bundle]) return NO;
+            if (![v[NSURLIsDirectoryKey] boolValue]) { if (![v[NSURLIsRegularFileKey] boolValue]) return NO; continue; }
+            if ([@[@"appex", @"app", @"xpc", @"systemextension", @"dext", @"plugin"] containsObject:item.pathExtension.lowercaseString] ||
+                [@[@"plugins", @"extensions", @"watch", @"appclips", @"xpcservices"] containsObject:item.lastPathComponent.lowercaseString]) return NO;
+            [pending addObject:item];
+        }
+    }
+    return YES;
+}
+
+// Resolve availability at runtime as iOS releases differ. These calls only
+// inspect normally-readable code; never use a certificate byte-search, a
+// profile's list of eligible certificates, or a display name as signer proof.
+static NSDictionary *StrataLiveSignature(NSURL *bundle, NSString *identifier, NSDictionary *browseEntitlements) {
+    __typeof__(&SecStaticCodeCreateWithPath) create = dlsym(RTLD_DEFAULT, "SecStaticCodeCreateWithPath");
+    __typeof__(&SecStaticCodeCheckValidity) check = dlsym(RTLD_DEFAULT, "SecStaticCodeCheckValidity");
+    __typeof__(&SecCodeCopySigningInformation) info = dlsym(RTLD_DEFAULT, "SecCodeCopySigningInformation");
+    const CFStringRef *chainKey = dlsym(RTLD_DEFAULT, "kSecCodeInfoCertificates");
+    const CFStringRef *entKey = dlsym(RTLD_DEFAULT, "kSecCodeInfoEntitlementsDict");
+    const CFStringRef *idKey = dlsym(RTLD_DEFAULT, "kSecCodeInfoIdentifier");
+    if (!create || !check || !info || !chainKey || !*chainKey || !entKey || !*entKey || !idKey || !*idKey) return nil;
+    SecStaticCodeRef code = NULL;
+    CFDictionaryRef raw = NULL;
+    // Strict validation of all architectures and nested code; no network flag.
+    const SecCSFlags allArchitecturesNestedStrict = kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate;
+    OSStatus result = create((__bridge CFURLRef)bundle, 0, &code);
+    if (result == errSecSuccess && code) result = check(code, allArchitecturesNestedStrict, NULL);
+    if (result == errSecSuccess && code) result = info(code, kSecCSSigningInformation, &raw);
+    if (code) CFRelease(code);
+    NSDictionary *signing = CFBridgingRelease(raw);
+    if (result != errSecSuccess || ![signing isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *entitlements = signing[(__bridge NSString *)*entKey];
+    NSArray *chain = signing[(__bridge NSString *)*chainKey];
+    if (![entitlements isKindOfClass:NSDictionary.class] || ![entitlements isEqualToDictionary:browseEntitlements] ||
+        ![signing[(__bridge NSString *)*idKey] isEqual:identifier] || ![chain isKindOfClass:NSArray.class] || !chain.count) return nil;
+    CFTypeRef leaf = (__bridge CFTypeRef)chain.firstObject;
+    if (CFGetTypeID(leaf) != SecCertificateGetTypeID()) return nil;
+    NSData *der = CFBridgingRelease(SecCertificateCopyData((SecCertificateRef)leaf));
+    return der.length ? @{@"certificate":der, @"entitlements":entitlements} : nil;
+}
+
+// This is read from the very same authenticated tunnel used for inventory,
+// not a device identifier inferred from the set in a provisioning profile.
+static NSString *StrataTunnelUDID(struct AdapterHandle *adapter, struct RsdHandshakeHandle *handshake, NSError **error) {
+    struct LockdowndClientHandle *client = NULL;
+    plist_t value = NULL; char *str = NULL; NSString *udid = nil;
+    if (!StrataIdeviceFailed(lockdownd_connect_rsd(adapter, handshake, &client), @"Opening device identity", error) && client &&
+        !StrataIdeviceFailed(lockdownd_get_value(client, "UniqueDeviceID", NULL, &value), @"Reading device identity", error) && value) {
+        if (plist_get_node_type(value) == PLIST_STRING) plist_get_string_val(value, &str);
+        if (str) udid = [NSString stringWithUTF8String:str];
+    }
+    if (str) plist_mem_free(str);
+    if (value) plist_free(value);
+    if (client) lockdownd_client_free(client);
+    return udid;
+}
+
++ (NSDictionary<NSString *, id> *)legacyRefreshInventoryForTeam:(NSString *)team only:(NSSet<NSString *> *)identifiers
             pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error {
-    if (!team.length) {
-        if (error) *error = StrataRefreshError(@"Sign in with the Apple account used to sign Strata first.");
+    return [self readRefreshInventoryForTeam:team only:identifiers hostIDs:nil pairingFile:pairingPath address:address port:port error:error];
+}
+
++ (NSDictionary<NSString *, id> *)hostRefreshInventoryForTeam:(NSString *)team identifiers:(NSSet<NSString *> *)identifiers
+            pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error {
+    NSMutableSet *ownIDs = [NSMutableSet set];
+    NSDictionary *bundles = [self installedEntitlementsInApp:NSBundle.mainBundle.bundleURL];
+    for (NSDictionary *entitlements in bundles.allValues) {
+        id appID = entitlements[@"application-identifier"];
+        if ([appID isKindOfClass:NSString.class] && [appID hasPrefix:[team stringByAppendingString:@"."]]) [ownIDs addObject:appID];
+    }
+    if (!identifiers.count || ![identifiers isSubsetOfSet:ownIDs]) {
+        if (error) *error = StrataRefreshError(@"The requested App IDs aren't verified components of this installation.");
         return nil;
     }
-    struct AdapterHandle *adapter = NULL;
-    struct RsdHandshakeHandle *handshake = NULL;
-    struct MisagentClientHandle *profilesClient = NULL;
-    struct InstallationProxyClientHandle *appsClient = NULL;
+    return [self readRefreshInventoryForTeam:team only:nil hostIDs:identifiers pairingFile:pairingPath address:address port:port error:error];
+}
+
++ (NSDictionary<NSString *, id> *)readRefreshInventoryForTeam:(NSString *)team only:(NSSet<NSString *> *)identifiers hostIDs:(NSSet<NSString *> *)hostIDs
+            pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error {
+    NSString *host = NSBundle.mainBundle.bundleIdentifier;
+    if (!team.length || !host.length) {
+        if (error) *error = StrataRefreshError(@"Strata’s installed identity is unavailable.");
+        return nil;
+    }
+    struct AdapterHandle *adapter = NULL; struct RsdHandshakeHandle *handshake = NULL;
+    struct MisagentClientHandle *profilesClient = NULL; struct InstallationProxyClientHandle *appsClient = NULL;
     uint8_t **profiles = NULL; size_t *lengths = NULL, profileCount = 0;
     plist_t *apps = NULL; size_t appCount = 0;
     NSMutableArray *matchingProfiles = [NSMutableArray array], *matchingApps = [NSMutableArray array];
+    NSMutableSet *permittedIDs = [NSMutableSet set];
     NSString *prefix = [team stringByAppendingString:@"."];
+    NSString *deviceID = nil;
     BOOL ok = NO;
     if (!StrataOpenTunnel(pairingPath, address, port, &adapter, &handshake, error)) return nil;
     do {
-        if (StrataIdeviceFailed(misagent_connect_rsd(adapter, handshake, &profilesClient), @"Opening the profile service", error)) break;
-        if (StrataIdeviceFailed(misagent_copy_all(profilesClient, &profiles, &lengths, &profileCount), @"Reading installed profiles", error)) break;
-        for (size_t i = 0; i < profileCount; i++) {
-            @autoreleasepool {
-                if (!profiles[i] || !lengths[i] || lengths[i] >= 4000000) continue;
-                NSData *data = [NSData dataWithBytes:profiles[i] length:lengths[i]];
-                NSDictionary *plist = StrataProfilePlist(data);
-                NSString *appID = [plist[@"Entitlements"] isKindOfClass:NSDictionary.class] ? plist[@"Entitlements"][@"application-identifier"] : nil;
-                if ([appID isKindOfClass:NSString.class] && [appID hasPrefix:prefix] && ![appID containsString:@"*"]) {
-                    [matchingProfiles addObject:data];
-                }
-            }
-        }
+        deviceID = StrataTunnelUDID(adapter, handshake, error);
+        if (!deviceID.length) { if (error) *error = StrataRefreshError(@"The paired iPhone did not report its identity."); break; }
         if (StrataIdeviceFailed(installation_proxy_connect_rsd(adapter, handshake, &appsClient), @"Opening the app inventory", error)) break;
-        // Request the signature entitlements explicitly. If iOS withholds them, the app is not eligible.
         plist_t options = plist_new_dict(), attributes = plist_new_array();
         plist_dict_set_item(options, "ApplicationType", plist_new_string("User"));
-        const char *keys[] = {"CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName",
+        const char *keys[] = {"CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName", "Path",
                               "CFBundleShortVersionString", "ApplicationType", "Entitlements"};
-        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
-            plist_array_append_item(attributes, plist_new_string(keys[i]));
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) plist_array_append_item(attributes, plist_new_string(keys[i]));
         plist_dict_set_item(options, "ReturnAttributes", attributes);
         struct IdeviceFfiError *browseError = installation_proxy_browse(appsClient, options, &apps, &appCount);
         plist_free(options);
         if (StrataIdeviceFailed(browseError, @"Reading installed apps", error)) break;
+        // Confirm the exact local install (including its randomized container), not just a matching bundle ID.
+        BOOL sameHost = NO;
+        NSURL *ours = NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath;
         for (size_t i = 0; i < appCount; i++) {
             @autoreleasepool {
                 NSDictionary *app = StrataAppPlist(apps[i]);
-                NSDictionary *entitlements = [app[@"Entitlements"] isKindOfClass:NSDictionary.class] ? app[@"Entitlements"] : nil;
                 NSString *identifier = app[@"CFBundleIdentifier"];
-                NSString *appID = entitlements[@"application-identifier"];
-                if (![identifier isKindOfClass:NSString.class] || ![appID isKindOfClass:NSString.class] ||
-                    ![appID isEqualToString:[prefix stringByAppendingString:identifier]]) continue;
-                NSString *name = app[@"CFBundleDisplayName"] ?: app[@"CFBundleName"] ?: identifier;
-                NSString *version = app[@"CFBundleShortVersionString"] ?: @"";
-                if (![name isKindOfClass:NSString.class]) name = identifier;
-                if (![version isKindOfClass:NSString.class]) version = @"";
-                [matchingApps addObject:@{@"id":identifier, @"name":name, @"version":version,
-                    @"type":app[@"ApplicationType"] ?: @"", @"entitlements":entitlements}];
+                if (![identifier isKindOfClass:NSString.class] || ![identifier isEqual:host]) continue;
+                NSDictionary *ents = app[@"Entitlements"];
+                sameHost = [ents isKindOfClass:NSDictionary.class] && [ents[@"application-identifier"] isEqual:[prefix stringByAppendingString:host]] &&
+                    [StrataInstalledBundleURL(app[@"Path"]).path isEqualToString:ours.path];
+            }
+            if (sameHost) break;
+        }
+        if (!sameHost) { if (error) *error = StrataRefreshError(@"The paired device did not confirm this installation of Strata."); break; }
+        if (hostIDs) [permittedIDs unionSet:hostIDs];
+        for (size_t i = 0; !hostIDs && i < appCount; i++) {
+            @autoreleasepool {
+                NSDictionary *app = StrataAppPlist(apps[i]);
+                NSString *identifier = app[@"CFBundleIdentifier"];
+                if (![identifier isKindOfClass:NSString.class] || !identifier.length || [identifier isEqual:host] ||
+                    [identifier hasPrefix:[host stringByAppendingString:@"."]] || [identifier.lowercaseString hasPrefix:@"com.apple."] ||
+                    (identifiers && ![identifiers containsObject:identifier]) || ![app[@"ApplicationType"] isEqual:@"User"]) continue;
+                NSDictionary *ents = app[@"Entitlements"];
+                if (![ents isKindOfClass:NSDictionary.class] || ![ents[@"application-identifier"] isEqual:[prefix stringByAppendingString:identifier]]) continue;
+                NSString *name = app[@"CFBundleDisplayName"] ?: app[@"CFBundleName"];
+                NSString *version = app[@"CFBundleShortVersionString"];
+                NSMutableDictionary *row = [@{@"id":identifier, @"name":[name isKindOfClass:NSString.class] ? name : identifier,
+                    @"version":[version isKindOfClass:NSString.class] ? version : @""} mutableCopy];
+                NSURL *bundle = StrataInstalledBundleURL(app[@"Path"]);
+                if (bundle && StrataStandaloneBundle(bundle)) {
+                    NSDictionary *signature = StrataLiveSignature(bundle, identifier, ents);
+                    if (signature) { [row addEntriesFromDictionary:signature]; [permittedIDs addObject:[prefix stringByAppendingString:identifier]]; }
+                }
+                [matchingApps addObject:row];
+            }
+        }
+        if (permittedIDs.count) {
+            if (StrataIdeviceFailed(misagent_connect_rsd(adapter, handshake, &profilesClient), @"Opening the profile service", error)) break;
+            if (StrataIdeviceFailed(misagent_copy_all(profilesClient, &profiles, &lengths, &profileCount), @"Reading installed profiles", error)) break;
+            for (size_t i = 0; i < profileCount; i++) {
+                @autoreleasepool {
+                    if (!profiles[i] || !lengths[i] || lengths[i] >= 4000000) continue;
+                    NSData *data = [NSData dataWithBytes:profiles[i] length:lengths[i]];
+                    NSDictionary *plist = StrataProfilePlist(data);
+                    id ents = plist[@"Entitlements"];
+                    id appID = [ents isKindOfClass:NSDictionary.class] ? ents[@"application-identifier"] : nil;
+                    if ([appID isKindOfClass:NSString.class] && [permittedIDs containsObject:appID]) [matchingProfiles addObject:data];
+                }
             }
         }
         ok = YES;
@@ -380,7 +580,8 @@ static NSDictionary *StrataAppPlist(plist_t node) {
     if (profilesClient) misagent_client_free(profilesClient);
     if (handshake) rsd_handshake_free(handshake);
     if (adapter) adapter_free(adapter);
-    return ok ? @{@"apps":matchingApps, @"profiles":matchingProfiles} : nil;
+    if (!ok) return nil;
+    return hostIDs ? @{@"profiles":matchingProfiles, @"device":deviceID} : @{@"apps":matchingApps, @"profiles":matchingProfiles, @"device":deviceID};
 }
 
 + (BOOL)installProfiles:(NSArray<NSData *> *)profiles uuids:(NSArray<NSString *> *)uuids pairingFile:(NSString *)pairingPath

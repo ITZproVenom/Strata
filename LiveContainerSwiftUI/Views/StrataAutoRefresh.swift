@@ -21,6 +21,9 @@ import UserNotifications
     @Published private(set) var busy = false
     @Published private(set) var status: String
     private var token: UUID?
+    private var backgroundOwner: UUID?
+    @Published private(set) var stopping = false
+    private var cancellationReason: String?
     private var watchdog: Task<Void, Never>?
     private var operation: Task<Void, Never>?
     private var checking = false
@@ -40,7 +43,10 @@ import UserNotifications
     /// Mobile data is the only way to the internet right now.
     var mobileOnly: Bool { path.map { $0.usesInterfaceType(.cellular) && !$0.usesInterfaceType(.wifi) && !$0.usesInterfaceType(.wiredEthernet) } ?? false }
     private var cellularBlocked: Bool { !(defaults.object(forKey: "StrataAutoRefreshCellular") as? Bool ?? true) && mobileOnly }
-    private var anotherRefreshRunning: Bool { defaults.double(forKey: "StrataShortcutRefreshRunningUntil") >= Date().timeIntervalSince1970 }
+    private var anotherRefreshRunning: Bool {
+        StrataNativeRefreshBridge.isRunning || StrataAppleAccount.shared.refreshing ||
+            defaults.double(forKey: "StrataShortcutRefreshRunningUntil") >= Date().timeIntervalSince1970
+    }
     private override init() {
         let previous = LCUtils.appGroupUserDefault.string(forKey: "StrataRefreshStatus") ?? "No refresh attempted yet."
         status = previous.hasPrefix("Refreshing") ? "The previous refresh did not return a result. Check the expiry date below or refresh again." : previous
@@ -75,15 +81,25 @@ import UserNotifications
     }
     private func runInBackground(_ task: BGTask) {
         schedule()   // the next one, whatever happens to this one
+        let owner = UUID()
+        var finished = false
+        @MainActor func finish(_ success: Bool) {
+            guard !finished else { return }
+            finished = true
+            task.setTaskCompleted(success: success)
+        }
         let work = Task { @MainActor in
             await self.networkKnown()
-            let done = await self.refreshIfDue(background: true)
-            task.setTaskCompleted(success: done)
+            guard !Task.isCancelled else { finish(false); return }
+            let done = await self.refreshIfDue(background: true, owner: owner)
+            finish(!Task.isCancelled && done)
         }
         task.expirationHandler = {
             Task { @MainActor in
-                if self.busy { self.cancel(message: "iOS ended the background refresh early. Strata tries again later.") }
+                guard !finished else { return }
+                if self.backgroundOwner == owner { self.cancel(message: "Background time expired.") }
                 work.cancel()
+                finish(false)   // a device-service call can outlive iOS's background task
             }
         }
     }
@@ -153,7 +169,11 @@ import UserNotifications
         else if busy { cancel(message: "Automatic refresh was turned off.") }
     }
     func reloadStatus() {
-        if let value = defaults.string(forKey: "StrataRefreshStatus"), !busy { status = value }
+        if let value = defaults.string(forKey: "StrataRefreshStatus"), !busy {
+            let unfinished = value.hasPrefix("Refreshing") || value.contains("Waiting for the current operation to return")
+            status = unfinished && !anotherRefreshRunning
+                ? "The previous refresh did not return a result. Check the installed expiry before retrying." : value
+        }
         objectWillChange.send()
     }
     /// Strata came to the front, or the network changed while it was there.
@@ -221,11 +241,12 @@ import UserNotifications
         return reachable
     }
     /// Returns false only when a refresh was needed and didn't happen.
-    private func refreshIfDue(background: Bool) async -> Bool {
+    private func refreshIfDue(background: Bool, owner: UUID? = nil) async -> Bool {
         guard !checking else { return true }
         checking = true; defer { checking = false }
         let expiry = installedExpiry
-        let prepared = StrataPreparedRefresh.current() != nil   // only the installing is left, also when it isn't due yet
+        let pending = StrataPreparedRefresh.current()
+        let prepared = pending != nil   // only the installing is left, also when it isn't due yet
         guard enabled || prepared, !busy, !anotherRefreshRunning, !DataManager.shared.model.isJITModalOpen,
               prepared || Date() >= nextDue else { return true }
         // On mobile data the first part can be done as long as the VPN is on; the second then waits for Wi-Fi.
@@ -238,13 +259,15 @@ import UserNotifications
         }
         if prepared && mobileOnly { possible = false }
         if possible {
-            guard !busy, !anotherRefreshRunning else { return true }
+            guard !Task.isCancelled, !busy, !anotherRefreshRunning else { return false }
             // After a failure, wait an hour before trying by itself again. The rest of a prepared one doesn't involve Apple.
-            let recent = Date().timeIntervalSince(lastAttempt ?? .distantPast) < 3
+            let retry: TimeInterval = pending?.hasVerifiedHost == true ? StrataRefreshPolicy.retryInterval : 3
+            let recent = Date().timeIntervalSince(lastAttempt ?? .distantPast) < retry
             if prepared ? !recent : StrataRefreshPolicy.shouldAttempt(now: Date(), lastSuccess: lastSuccess, lastAttempt: lastAttempt, expiry: expiry, days: days) {
-                start(interactive: false)
+                let previous = lastSuccess
+                start(interactive: false, owner: owner)
                 await operation?.value
-                return defaults.object(forKey: "StrataRefreshLastSuccess") as? Date ?? .distantPast > Date().addingTimeInterval(-600)
+                return !Task.isCancelled && lastSuccess != previous
             }
         }
         if background { noteMissed(tunnel: tunnel, prepared: prepared) } else { remind(expiry: expiry) }
@@ -285,6 +308,7 @@ import UserNotifications
         else { run() }
     }
     func launchRefreshShortcut() {
+        guard !busy, !anotherRefreshRunning else { return }
         showReminder = false
         guard defaults.bool(forKey: "StrataVPNAutomationSetupConfirmed") else {
             setStatus("Set up the Shortcut in Refresh settings first.")
@@ -358,8 +382,11 @@ import UserNotifications
         planReminders(); schedule()
     }
     /// `interactive` may also sign Strata again, which closes it, so that never happens by itself.
-    private func start(interactive: Bool) {
-        busy = true
+    private func start(interactive: Bool, owner: UUID? = nil) {
+        // All callers, including an asynchronous VPN callback, recheck at the point of acquisition.
+        guard !Task.isCancelled, !busy, !anotherRefreshRunning else { return }
+        busy = true; stopping = false; cancellationReason = nil; backgroundOwner = owner
+        defaults.set(Int(getpid()), forKey: "StrataRefreshUIOwnerPID")
         defaults.set(Date(), forKey: "StrataRefreshLastAttempt")
         // Signing Strata again takes longer than renewing its profiles.
         let limit = interactive ? 300.0 : 90.0
@@ -369,26 +396,31 @@ import UserNotifications
         watchdog = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000)) } catch { return }
             guard self.token == current else { return }
-            self.cancel(message: "The refresh timed out. Check \(StrataVPN.name) and the pairing file, then retry.")
+            self.cancel(message: "Refresh timed out.")
         }
         operation = Task { @MainActor in
             var failure: String?, message = ""
-            do { message = try await StrataAppleAccount.shared.runRefresh(interactive: interactive) }
+            do { try Task.checkCancellation(); message = try await StrataAppleAccount.shared.runRefresh(interactive: interactive) }
             catch { failure = error.localizedDescription; if error is StrataMobileDataError { self.mobileDataPaused = true } }
             guard self.token == current else { return }
-            self.complete(error: failure, success: message)
+            if let reason = self.cancellationReason {
+                self.complete(error: reason + " The operation has ended. Check the installed expiry before retrying.", success: "")
+            } else { self.complete(error: failure, success: message) }
         }
     }
     func cancel(message: String) {
-        guard busy else { return }
-        // Clear our token before cancellation can deliver a late completion.
-        let running = operation
-        complete(error: message, success: "")
-        running?.cancel()
+        guard busy, !stopping else { return }
+        stopping = true
+        cancellationReason = message
+        watchdog?.cancel()
+        setStatus(message + " Waiting for the current operation to return; another refresh cannot start yet.")
+        operation?.cancel()
     }
     private func complete(error: String?, success: String) {
-        token = nil; watchdog?.cancel(); watchdog = nil; operation = nil; busy = false
+        token = nil; watchdog?.cancel(); watchdog = nil; operation = nil
+        stopping = false; cancellationReason = nil; backgroundOwner = nil; busy = false
         defaults.removeObject(forKey: "StrataNativeRefreshRunningUntil")
+        defaults.removeObject(forKey: "StrataRefreshUIOwnerPID")
         if let error { setStatus(error) }
         else { defaults.set(Date(), forKey: "StrataRefreshLastSuccess"); showReminder = false
             if mobileDataPaused {
@@ -477,12 +509,12 @@ struct StrataAutoRefreshSettings: View {
                 Text(refresh.status).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled).accessibilityIdentifier("refresh.status")
                 if refresh.nativeReady {
                     if account.refreshing { ProgressView(value: account.refreshProgress); Text(account.status).font(.footnote).foregroundStyle(.secondary) }
-                    Button(refresh.busy ? "Refreshing…" : "Refresh now") { refresh.run() }.disabled(refresh.busy).accessibilityIdentifier("refresh.now")
+                    Button(refresh.stopping ? "Stopping…" : refresh.busy ? "Refreshing…" : "Refresh now") { refresh.run() }.disabled(refresh.busy).accessibilityIdentifier("refresh.now")
                     if automationReady { Button("Refresh with the Shortcut") { refresh.launchRefreshShortcut() }.disabled(refresh.busy) }
                 } else {
                     NavigationLink { StrataAppleAccountView() } label: { Label("Set up refresh: sign in and pair", systemImage: "person.crop.circle.badge.exclamationmark") }
                 }
-                if refresh.busy { Button("Cancel refresh", role: .cancel) { refresh.cancel(message: "Refresh cancelled.") } }
+                if refresh.busy && !refresh.stopping { Button("Cancel refresh", role: .cancel) { refresh.cancel(message: "Cancellation requested.") } }
             } footer: { Text(StrataVPN.usesWireGuard ? (StrataVPN.canTurnOnWireGuard ? "Refresh now turns WireGuard on by itself when it is off." : "Turn on “Strata” in WireGuard first, or let Strata do it: see VPN below.") : StrataVPN.usesLocalDevVPN ? "Refresh now turns LocalDevVPN on by itself when it is off." : "Set up the VPN below first.") }
             Section {
                 StrataRefreshChecklist { setup = true }

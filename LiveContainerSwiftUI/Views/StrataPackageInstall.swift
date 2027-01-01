@@ -46,6 +46,11 @@ struct StrataHomeScreenApp: Codable, Identifiable {
     /// The newest profile installed for it, and the certificate it is signed with (DER).
     var profile: Data, certificate: Data
     var problem: String?
+    // Optional for compatibility with existing tracked-app and prepared-refresh plists.
+    // Only the pending queue needs the baseline. Only live inventory supplies signing evidence.
+    var preparedFromUUID: String?
+    var preparedFromExpiry: Date?
+    var signedEntitlements: Data?
     var expires: Date? { StrataProfile(data: profile)?.expiration }
 }
 @MainActor final class StrataHomeScreenApps: ObservableObject {
@@ -54,9 +59,22 @@ struct StrataHomeScreenApp: Codable, Identifiable {
     private static let file = LCPath.docPath.appendingPathComponent("Strata3/HomeScreenApps.plist")
     private init() { apps = (try? PropertyListDecoder().decode([StrataHomeScreenApp].self, from: Data(contentsOf: Self.file))) ?? [] }
     func update(_ app: StrataHomeScreenApp) {
-        apps.removeAll { $0.id == app.id }; apps.append(app)
+        var record = app
+        record.preparedFromUUID = nil; record.preparedFromExpiry = nil; record.signedEntitlements = nil
+        apps.removeAll { $0.id == record.id }; apps.append(record)
         apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         save()
+    }
+    /// Async refresh operations must never add back an app that was removed in the meantime.
+    @discardableResult func updateIfTracked(_ app: StrataHomeScreenApp) -> Bool {
+        guard apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else { return false }
+        update(app)
+        return true
+    }
+    func note(_ problem: String, for app: StrataHomeScreenApp) {
+        if var record = apps.first(where: { $0.id == app.id && $0.certificate == app.certificate }) {
+            record.problem = problem; updateIfTracked(record)
+        }
     }
     func forget(_ id: String) { apps.removeAll { $0.id == id }; save() }
     private func save() {
@@ -87,7 +105,8 @@ extension StrataAppleAccount {
             guard let main = plan.mainProfile else { throw StrataAddonError("Strata's new profile is missing. Nothing was changed.") }
             let installed = plan.bundles, profiles = plan.profiles, work = Self.workFolder
             defer { try? FileManager.default.removeItem(at: work) }
-            _ = await renewHomeScreenApps(plan: plan, tunnel: tunnel) { self.progress($0, 0.25) }
+            let homeProblems = await renewHomeScreenApps(plan: plan, tunnel: tunnel) { self.progress($0, 0.25) }
+            if !homeProblems.isEmpty { StrataRefreshLog.add("Update: some selected Home Screen profiles were not verified") }
             try Task.checkCancellation()
             progress("Unpacking Strata \(package.strataVersion)…", 0.3)
             let ipa = try await Task.detached(priority: .userInitiated) { () throws -> URL in
@@ -105,7 +124,7 @@ extension StrataAppleAccount {
             }.value
             try Task.checkCancellation()
             try await replaceStrata(with: ipa, profile: main.uuid, updatedFrom: StrataVersion.display, tunnel: tunnel) { self.progress($0, 0.45 + $1 * 0.55) }
-            return "Strata \(package.strataVersion) is installed. Close Strata and open it again."
+            return "iOS accepted the Strata \(package.strataVersion) update. Reopen Strata to verify the replacement." + (homeProblems.isEmpty ? "" : " " + homeProblems.joined(separator: " "))
         }
     }
 
@@ -169,7 +188,7 @@ extension StrataAppleAccount {
                 throw StrataAddonError(StrataPackagePolicy.explain(installError: error.localizedDescription))
             }
             StrataHomeScreenApps.shared.update(StrataHomeScreenApp(id: identifier, name: package.name, version: package.version, profile: profile.data, certificate: certificate))
-            return "\(package.name) is on your Home Screen. Strata refreshes it together with itself."
+            return "\(package.name) is on your Home Screen and selected for refresh."
         }
     }
 
@@ -198,49 +217,67 @@ extension StrataAppleAccount {
 
     /// The App ID's profile, registering the App ID first when Apple doesn't have it (any more).
     private func appProfile(identifier: String, name: String, extraMemory: Bool, forceNew: Bool = false, listed: [[String: Any]], session: AppleAPISession, team: Team) async throws -> StrataProfile {
+        try Task.checkCancellation()
         var item = listed.first { $0["identifier"] as? String == identifier }
         let appIDName = StrataPackagePolicy.appIDName(name)
         if item == nil { item = try await portal("ios/addAppId", ["identifier": identifier, "name": appIDName], session: session, team: team)["appId"] as? [String: Any] }
         guard let id = item?["appIdId"] as? String else { throw StrataAddonError("Apple didn't register an App ID for \(name).") }
+        try Task.checkCancellation()
         var profile = try await freshProfile(id, always: forceNew, session: session, team: team)
         let memoryKey = "com.apple.developer.kernel.increased-memory-limit"
         if extraMemory, profile.entitlements[memoryKey] == nil {
+            try Task.checkCancellation()
             _ = try await AppleAPI.shared.updateAppID(AppID(name: appIDName, identifier: id, bundleIdentifier: identifier, expirationDate: nil, features: [:]),
                                                       capabilities: ["INCREASED_MEMORY_LIMIT"], team: team, session: session)
+            try Task.checkCancellation()
             profile = try await freshProfile(id, always: true, session: session, team: team)
         }
         guard profile.applicationIdentifier == team.identifier + "." + identifier, profile.expiration > Date() else { throw StrataAddonError("Apple's profile for \(name) can't be used.") }
         return profile
     }
 
-    /// Uploads and installs. The call that waits for iOS has no time limit of its own, so this stops waiting after
-    /// five minutes without any news, and shows meanwhile that it is still waiting.
+    @MainActor private final class InstallProgressState {
+        var open = true, news = ProcessInfo.processInfo.systemUptime, fraction = 0.0, step = ""
+    }
+
+    /// iOS may still be copying or installing the IPA during long gaps between progress
+    /// messages. Silence is not a result: keep the staging files and exclusive job ownership
+    /// until the native call returns. An already submitted installation cannot be withdrawn.
     func install(_ ipa: URL, replacingStrata: Bool, tunnel: Tunnel, report: @escaping @MainActor (String, Double) -> Void) async throws {
-        var news = Date(), step = "", fraction = 0.0
-        var watch: Task<Void, Never>?
-        defer { watch?.cancel() }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            var waiting: CheckedContinuation<Void, Error>? = continuation
-            let finish: @MainActor (Result<Void, Error>) -> Void = { waiting?.resume(with: $0); waiting = nil }
-            Task.detached(priority: .userInitiated) {
-                do {
-                    try StrataSelfRefresh.installIPA(ipa, replacingStrata: replacingStrata, pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port) { now, text in
-                        Task { @MainActor in
-                            guard waiting != nil else { return }
-                            news = Date(); step = text; fraction = now; report(text, now)
-                        }
+        try Task.checkCancellation()
+        let state = InstallProgressState()
+        let progress: @MainActor (Double, String) -> Void = { now, text in
+            guard state.open else { return }
+            state.news = ProcessInfo.processInfo.systemUptime; state.fraction = now; state.step = text
+            report(text, now)
+        }
+        let watch = Task { @MainActor in
+            var lastStallNotice = 0
+            while (try? await Task.sleep(nanoseconds: 1_000_000_000)) != nil {
+                guard state.open else { return }
+                let quiet = Int(ProcessInfo.processInfo.systemUptime - state.news)
+                if quiet >= 300 {
+                    if quiet - lastStallNotice >= 30 {
+                        lastStallNotice = quiet
+                        report("No iOS progress for \(quiet / 60) min. The installation is still pending. Don't start another install or remove the pairing file.", state.fraction)
                     }
-                    await finish(.success(()))
-                } catch { await finish(.failure(error)) }
-            }
-            watch = Task { @MainActor in
-                while (try? await Task.sleep(nanoseconds: 1_000_000_000)) != nil {
-                    let quiet = Int(Date().timeIntervalSince(news))
-                    if quiet >= 300 { finish(.failure(StrataAddonError("iOS hasn't answered for 5 minutes, so the installation isn't confirmed. Check \(StrataVPN.name) and try again."))); return }
-                    if quiet >= 5, !replacingStrata { report("\(step) Waiting for iOS (\(quiet) s)", fraction) }
+                } else {
+                    lastStallNotice = 0
+                    if quiet >= 5, !replacingStrata { report("\(state.step) Waiting for iOS (\(quiet) s)", state.fraction) }
                 }
             }
         }
+        defer { state.open = false; watch.cancel() }
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            try StrataSelfRefresh.installIPA(ipa, replacingStrata: replacingStrata, pairingFile: tunnel.pairing,
+                                             address: tunnel.address, port: tunnel.port) { now, text in
+                Task { @MainActor in progress(now, text) }
+            }
+        }
+        // Cancellation can prevent entry into the native call. After entry the callback API
+        // has no safe abort: let it finish and report its real result before releasing the lock.
+        try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
     }
 
     // MARK: Refreshing the installed apps
@@ -250,70 +287,170 @@ extension StrataAppleAccount {
         let prepared = await prepareHomeScreenApps(plan: plan, report: report)
         return await installHomeScreenProfiles(prepared.apps, tunnel: tunnel) + prepared.problems
     }
-    /// Discover compatible existing installations on every refresh. The installed
-    /// profile, not a stale Strata/SideStore list, is the source of truth.
+    private typealias ProfileRule = StrataProfileRenewalPolicy
+    private typealias Evidence = (profile: StrataProfile, signed: [String: Any])
+
+    private func pairedDevice(_ tunnel: Tunnel) async throws -> String {
+        try Task.checkCancellation()
+        return try await Task.detached(priority: .userInitiated) {
+            try StrataSelfRefresh.deviceIdentifier(pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port)
+        }.value
+    }
+
+    /// An entry in our plist, or a certificate listed in a provision, is not proof of the
+    /// installed binary's signer. Discovery returns only entries with independent live evidence.
+    private func evidence(for tracked: StrataHomeScreenApp, in found: [StrataHomeScreenApp],
+                          team: String, device: String) throws -> Evidence {
+        let matches = found.filter { $0.id == tracked.id }
+        guard matches.count == 1, let app = matches.first, app.certificate == tracked.certificate,
+              let profile = StrataProfile(data: app.profile), UUID(uuidString: profile.uuid) != nil,
+              let bytes = app.signedEntitlements,
+              let signed = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+              profile.applicationIdentifier == team + "." + app.id,
+              signed["application-identifier"] as? String == profile.applicationIdentifier,
+              signed["com.apple.developer.team-identifier"] as? String == team,
+              profile.entitlements["com.apple.developer.team-identifier"] as? String == team,
+              ProfileRule.listsCertificate(app.certificate, in: profile.certificates),
+              ProfileRule.listsDevices([device], in: profile.devices),
+              signed.allSatisfy({ StrataProfile.allows(profile.entitlements[$0.key], $0.value) })
+        else { throw StrataAddonError("the installed app, its signer or its permissions could not be verified on this iPhone.") }
+        return (profile, signed)
+    }
+
+    private func decision(_ candidate: StrataProfile, tracked: StrataHomeScreenApp, team: String,
+                          device: String, live: Evidence, baseline: ProfileRule.Version) -> ProfileRule.Decision {
+        ProfileRule.evaluate(teamID: team, bundleID: tracked.id,
+            signedAppID: live.signed["application-identifier"] as? String ?? "", candidateAppID: candidate.applicationIdentifier,
+            deviceMatches: ProfileRule.listsDevices([device], in: candidate.devices),
+            certificateMatches: ProfileRule.listsCertificate(tracked.certificate, in: candidate.certificates),
+            entitlementsMatch: candidate.entitlements["com.apple.developer.team-identifier"] as? String == team &&
+                live.signed.allSatisfy { StrataProfile.allows(candidate.entitlements[$0.key], $0.value) },
+            previous: baseline, current: .init(uuid: live.profile.uuid, expiry: live.profile.expiration),
+            candidate: .init(uuid: candidate.uuid, expiry: candidate.expiration), now: Date())
+    }
+
     func prepareHomeScreenApps(plan: RenewalPlan, report: (String) -> Void) async -> (apps: [StrataHomeScreenApp], problems: [String]) {
-        let store = StrataHomeScreenApps.shared
-        report("Checking installed Home Screen apps…")
-        let inventory: (apps: [StrataHomeScreenApp], skipped: [String])
+        await prepareHomeScreenApps(plan: plan, excluding: [], report: report)
+    }
+
+    func prepareHomeScreenApps(plan: RenewalPlan, excluding confirmed: Set<String>, report: (String) -> Void) async -> (apps: [StrataHomeScreenApp], problems: [String]) {
+        let store = StrataHomeScreenApps.shared, team = plan.team.identifier
+        let selected = store.apps.filter { !confirmed.contains($0.id) }
+        guard !selected.isEmpty else { return ([], []) }
+        guard team == StrataInstallSigning.current.teamID else {
+            return ([], ["Selected Home Screen apps weren't refreshed: the signing team does not match this installation."])
+        }
+        report("Checking selected Home Screen apps…")
+        let inventory: [StrataHomeScreenApp], device: String
         do {
             let tunnel = try Tunnel.configured()
-            inventory = try await StrataLegacyRefreshDiscovery.scan(team: plan.team.identifier, tunnel: tunnel)
-        } catch {
-            return ([], ["Home Screen apps couldn't be verified: \(error.localizedDescription)"])
-        }
-        let discovered = Dictionary(inventory.apps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var problems = inventory.skipped.map { "\($0) wasn't refreshed: its installed profile couldn't be identified safely." }
-        // Enroll only same-team, unambiguous installed profiles. Never replace
-        // an app's signing identity, and never delete or reinstall its data.
-        for app in inventory.apps where !store.apps.contains(where: { $0.id == app.id }) { store.update(app) }
-        var renewed: [StrataHomeScreenApp] = []
-        for var app in store.apps {
-            if Task.isCancelled { return ([], ["Refresh was cancelled."]) }
+            device = try await pairedDevice(tunnel)
+            inventory = try await StrataLegacyRefreshDiscovery.scan(team: team, tunnel: tunnel, only: Set(selected.map(\.id))).apps
+        } catch { return ([], ["Selected Home Screen apps couldn't be verified: \(error.localizedDescription)"]) }
+        // Discovery is evidence, not enrollment. Do not look up unrelated apps at Apple, add
+        // them to the refresh list, or report unrelated inventory entries as refresh failures.
+        var renewed: [StrataHomeScreenApp] = [], problems: [String] = []
+        for var app in selected {
+            if Task.isCancelled { problems.append("Refresh cancelled; the remaining apps weren't prepared."); break }
             do {
-                guard let installed = discovered[app.id], installed.certificate == app.certificate,
-                      let previous = StrataProfile(data: installed.profile) else {
-                    throw StrataAddonError("the installed app or its signing certificate could not be verified; no profile was installed.")
+                guard store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else {
+                    throw StrataAddonError("it is no longer selected for this signing certificate.")
                 }
-                let extraMemory = previous.entitlements["com.apple.developer.kernel.increased-memory-limit"] != nil
+                let live = try evidence(for: app, in: inventory, team: team, device: device)
+                let baseline = ProfileRule.Version(uuid: live.profile.uuid, expiry: live.profile.expiration)
+                let extraMemory = live.signed["com.apple.developer.kernel.increased-memory-limit"] as? Bool == true
                 var profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, listed: plan.registered, session: plan.session, team: plan.team)
-                // Apple may return an existing, unexpired profile. That isn't a
-                // refresh. Request a genuinely newer one, then check again.
-                if profile.expiration <= previous.expiration.addingTimeInterval(60) {
+                try Task.checkCancellation()
+                if !ProfileRule.advances(profile.expiration, over: baseline.expiry) {
+                    guard store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else {
+                        throw StrataAddonError("it is no longer selected.")
+                    }
                     profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, forceNew: true, listed: plan.registered, session: plan.session, team: plan.team)
                 }
-                guard profile.expiration > previous.expiration.addingTimeInterval(60), StrataThisDevice.isListed(in: profile.devices) else {
-                    throw StrataAddonError("Apple didn't issue a later profile for this iPhone. Nothing was installed.")
+                try Task.checkCancellation()
+                guard decision(profile, tracked: app, team: team, device: device, live: live, baseline: baseline) == .install else {
+                    throw StrataAddonError("Apple didn't issue a later compatible profile for its exact App ID, device, signing certificate and permissions.")
                 }
-                guard profile.certificates.contains(app.certificate) else {
-                    throw StrataAddonError("its signing certificate is no longer accepted. Re-sign the original IPA with the current certificate; no app was deleted.")
-                }
-                let lacking = profile.missing(signed: previous.entitlements, previous: previous)
-                guard lacking.isEmpty else { throw StrataAddonError("Apple's new profile lacks \(lacking.joined(separator: ", ")).") }
-                app.profile = profile.data; app.problem = nil
+                app.profile = profile.data; app.problem = nil; app.signedEntitlements = nil
+                app.preparedFromUUID = baseline.uuid; app.preparedFromExpiry = baseline.expiry
                 renewed.append(app)
             } catch {
-                app.problem = error.localizedDescription; store.update(app)
-                problems.append("\(app.name) wasn't refreshed: \(error.localizedDescription)")
+                store.note(error.localizedDescription, for: app)
+                problems.append("\(app.name) wasn't prepared: \(error.localizedDescription)")
             }
         }
         return (renewed, problems)
     }
 
-    /// The part that needs the VPN.
-    func installHomeScreenProfiles(_ prepared: [StrataHomeScreenApp], tunnel: Tunnel) async -> [String] {
-        // One removed from the list in the meantime stays removed.
-        let store = StrataHomeScreenApps.shared, renewed = prepared.filter { app in store.apps.contains { $0.id == app.id } }
-        guard !renewed.isEmpty else { return [] }
-        let data = renewed.map(\.profile), uuids = data.compactMap { StrataProfile(data: $0)?.uuid }
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                try StrataSelfRefresh.installProfiles(data, uuids: uuids, pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port) { _, _ in }
-            }.value
-            renewed.forEach(store.update)
-            return []
-        } catch { return ["Your Home Screen apps weren't refreshed: \(error.localizedDescription)"] }
+    /// Separate readback for each app: a transport failure is not proof that none (or all)
+    /// installed. Keep its candidate to reconcile with live state before the next attempt.
+    func applyHomeScreenProfiles(_ prepared: [StrataHomeScreenApp], tunnel: Tunnel) async
+        -> (installed: [String], problems: [String], retry: [StrataHomeScreenApp]) {
+        let store = StrataHomeScreenApps.shared
+        guard !prepared.isEmpty else { return ([], [], []) }
+        guard let team = StrataInstallSigning.current.teamID, !team.isEmpty else {
+            return ([], ["The signing team could not be verified; no Home Screen profiles were submitted."], [])
+        }
+        let device: String
+        do { device = try await pairedDevice(tunnel) }
+        catch { return ([], ["Selected Home Screen apps couldn't be verified: \(error.localizedDescription)"], prepared) }
+        var installed: [String] = [], problems: [String] = [], retry: [StrataHomeScreenApp] = []
+        let duplicates = Set(Dictionary(grouping: prepared, by: \.id).filter { $0.value.count != 1 }.keys)
+        for (index, app) in prepared.enumerated() {
+            if Task.isCancelled {
+                problems.append("Refresh cancelled; the remaining profiles weren't submitted.")
+                retry.append(contentsOf: prepared[index...]); break
+            }
+            var retryable = false
+            do {
+                guard !duplicates.contains(app.id), !app.certificate.isEmpty,
+                      store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }),
+                      let candidate = StrataProfile(data: app.profile),
+                      let uuid = app.preparedFromUUID, let expiry = app.preparedFromExpiry else {
+                    throw StrataAddonError("it is no longer selected or the saved request is ambiguous or outdated.")
+                }
+                retryable = true
+                let found = try await StrataLegacyRefreshDiscovery.scan(team: team, tunnel: tunnel, only: [app.id]).apps
+                try Task.checkCancellation()
+                retryable = false
+                let live = try evidence(for: app, in: found, team: team, device: device)
+                guard store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else {
+                    throw StrataAddonError("it is no longer selected.")
+                }
+                switch decision(candidate, tracked: app, team: team, device: device, live: live, baseline: .init(uuid: uuid, expiry: expiry)) {
+                case .reject: throw StrataAddonError("the saved profile no longer advances or matches the installed app. A new refresh is needed.")
+                case .alreadyInstalled:
+                    guard live.profile.data == candidate.data else { throw StrataAddonError("the installed profile differs from the saved one.") }
+                case .install:
+                    retryable = true
+                    try Task.checkCancellation()
+                    // Give only one profile to the native call. Once iOS has accepted it, cancellation
+                    // can't undo it; readback finishes for this app, then the loop stops.
+                    let worker = Task.detached(priority: .userInitiated) {
+                        try Task.checkCancellation()
+                        try StrataSelfRefresh.installProfiles([candidate.data], uuids: [candidate.uuid], pairingFile: tunnel.pairing,
+                            address: tunnel.address, port: tunnel.port) { _, _ in }
+                    }
+                    try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+                }
+                guard store.updateIfTracked(app) else {
+                    retryable = false
+                    throw StrataAddonError("its refresh selection changed during verification; its tracking record wasn't changed.")
+                }
+                installed.append(app.id)
+            } catch {
+                store.note(error.localizedDescription, for: app)
+                problems.append("\(app.name): \(error.localizedDescription)")
+                if retryable { retry.append(app) }
+            }
+        }
+        return (installed, problems, retry)
     }
+
+    func installHomeScreenProfiles(_ prepared: [StrataHomeScreenApp], tunnel: Tunnel) async -> [String] {
+        await applyHomeScreenProfiles(prepared, tunnel: tunnel).problems
+    }
+
 }
 
 // MARK: - Screens
@@ -410,7 +547,7 @@ struct StrataHomeScreenAppsView: View {
                         .disabled(!StrataAutoRefresh.shared.nativeReady).accessibilityIdentifier("homeapps.install")
                 }
             } header: { Text("Install an app") } footer: {
-                Text("The app gets its own icon and runs directly in iOS, without Strata. Connect \(StrataVPN.name) first. With a free Apple account iOS allows three such apps at a time, Strata included, and Apple registers at most 10 new apps in 7 days. Apps you add inside Strata have no such limit. Features that need Apple's approval, like notifications from a server or iCloud, don't work in apps signed this way.")
+                Text("Installing here also adds this app to the refresh list. The app gets its own icon and runs directly in iOS, without Strata. Connect \(StrataVPN.name) first. With a free Apple account iOS allows three such apps at a time, Strata included, and Apple registers at most 10 new apps in 7 days. Apps you add inside Strata have no such limit. Features that need Apple's approval, like notifications from a server or iCloud, don't work in apps signed this way.")
             }
             Section {
                 NavigationLink { StrataLegacyRefreshView() } label: {
@@ -430,8 +567,8 @@ struct StrataHomeScreenAppsView: View {
                         }
                         .swipeActions { Button("Remove") { store.forget(app.id) }.tint(.orange) }
                     }
-                } header: { Text("Installed by Strata") } footer: {
-                    Text("Refreshed every time Strata refreshes. Delete an app from the Home Screen like any other, then swipe it away here so it is no longer refreshed.")
+                } header: { Text("Selected for refresh") } footer: {
+                    Text("Only apps on this list are refreshed. Swipe to remove an app from the list without uninstalling it or deleting its data.")
                 }
             }
         }

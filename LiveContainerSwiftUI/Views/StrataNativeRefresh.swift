@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 import Security
 import StosSign_API
 import StosSign_Common
@@ -137,26 +138,28 @@ enum StrataRenewedExpiry {
 }
 
 /// This iPhone's identifier. Apps can't ask iOS for it, but Strata's own profile lists the devices it may run on.
-enum StrataThisDevice {
-    private static let key = "StrataDeviceIdentifier"
+@MainActor enum StrataThisDevice {
     private static let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision").flatMap { StrataProfile(file: $0) }
     private static var installed: Set<String> { profile?.devices ?? [] }
-    private static var known: String? {
-        if installed.count == 1 { return installed.first }
-        // A backup restored on another iPhone brings the old one's along.
-        return LCUtils.appGroupUserDefault.string(forKey: key).flatMap { installed.isEmpty || installed.contains($0) ? $0 : nil }
+    // Never trust a UserDefaults UDID restored from another iPhone. A direct paired-device answer
+    // is used for this process; otherwise require coverage of every device the embedded profile lists.
+    private static var verifiedDevice: String?
+    private static var known: String? { verifiedDevice ?? (installed.count == 1 ? installed.first : nil) }
+    static func isListed(in devices: Set<String>) -> Bool {
+        StrataProfileRenewalPolicy.listsDevices(known.map { Set([$0]) } ?? installed, in: devices)
     }
-    static func isListed(in devices: Set<String>) -> Bool { known.map(devices.contains) ?? installed.isSubset(of: devices) }
-    /// What to register: this iPhone. When it can't be told apart, the devices the same account had before.
-    @MainActor static func identifiers(team: String) async throws -> [String] {
-        if let known { return [known] }
+    static func identifiers(team: String) async throws -> [String] {
+        try Task.checkCancellation()
+        if let known, StrataProfileRenewalPolicy.listsDevices([known], in: [known]) { return [known] }
         if await StrataAutoRefresh.tunnelReachable(), let tunnel = try? StrataAppleAccount.Tunnel.configured(),
-           let id = try? await Task.detached(operation: { try StrataSelfRefresh.deviceIdentifier(pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port) }).value {
-            LCUtils.appGroupUserDefault.set(id, forKey: key)
+           let id = try? await Task.detached(operation: { try StrataSelfRefresh.deviceIdentifier(pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port) }).value,
+           StrataProfileRenewalPolicy.listsDevices([id], in: installed.isEmpty ? [id] : installed) {
+            try Task.checkCancellation()
+            verifiedDevice = id
             return [id]
         }
-        if !installed.isEmpty, installed.count <= 10, profile?.applicationIdentifier.hasPrefix(team + ".") == true { return installed.sorted() }
-        throw StrataAddonError("This Apple ID doesn't know this iPhone yet. Connect \(StrataVPN.name) and try again, so that Strata can register it.")
+        // Do not register a whole team's devices just to guess which one is this phone.
+        throw StrataAddonError("This iPhone couldn't be identified. Connect \(StrataVPN.name) and try again so Strata can register this iPhone.")
     }
 }
 
@@ -165,6 +168,7 @@ enum StrataThisDevice {
 extension StrataAppleAccount {
     /// One request to Apple's developer services; throws Apple's own message when it refuses.
     func portal(_ endpoint: String, _ parameters: [String: String] = [:], session: AppleAPISession, team: Team?) async throws -> [String: Any] {
+        try Task.checkCancellation()
         let reply: [String: Any]
         do {
             reply = try await AppleAPI.shared.sendRequestWithURL(requestURL: AppleAPI.shared.qhURL.appendingPathComponent(endpoint + ".action"),
@@ -172,7 +176,8 @@ extension StrataAppleAccount {
         } catch let error as URLError { throw error } catch {
             throw StrataAddonError("Apple's reply couldn't be read. If this keeps happening, sign in again.")
         }
-        let code = (reply["resultCode"] as? NSNumber)?.intValue ?? 0
+        try Task.checkCancellation()
+        guard let code = (reply["resultCode"] as? NSNumber)?.intValue ?? (reply["resultCode"] as? String).flatMap(Int.init) else { throw StrataAddonError("Apple did not confirm the developer request.") }
         guard code == 0 else {
             if code == 1100 { throw StrataAddonError(signedOutByApple()) }
             throw StrataAddonError("\((reply["userString"] as? String) ?? (reply["resultString"] as? String) ?? "Apple refused the request.") (\(code))")
@@ -254,8 +259,16 @@ extension StrataAppleAccount {
             guard FileManager.default.fileExists(atPath: pairing) else { throw StrataAddonError("Make a pairing file first: Apple Account & Signing → Pairing file.") }
             let defaults = LCUtils.appGroupUserDefault
             StrataVPN.ready()
-            return Tunnel(pairing: pairing, address: defaults.string(forKey: "StrataJITDeviceAddress") ?? "10.7.0.1",
-                          port: UInt16(defaults.string(forKey: "StrataJITRemotePairPort") ?? "") ?? 49152)
+            let raw = (defaults.string(forKey: "StrataJITDeviceAddress") ?? "10.7.0.1").trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = raw.components(separatedBy: "/")
+            var ipv4 = in_addr()
+            guard parts.count <= 2, inet_pton(AF_INET, parts[0], &ipv4) == 1,
+                  parts.count == 1 || (Int(parts[1]).map { (0...32).contains($0) } ?? false) else {
+                throw StrataAddonError("The paired device address is invalid. Check the IPv4 address in VPN settings.")
+            }
+            let rawPort = defaults.string(forKey: "StrataJITRemotePairPort") ?? ""
+            guard let port = UInt16(rawPort.isEmpty ? "49152" : rawPort), port != 0 else { throw StrataAddonError("Check the paired device port in VPN settings.") }
+            return Tunnel(pairing: pairing, address: parts[0], port: port)
         }
     }
     /// New profiles for everything in the installed Strata, checked so that it can open with them.
@@ -282,11 +295,12 @@ extension StrataAppleAccount {
         }
         var bundles: [String: (appID: String, entitlements: [String: Any], previous: StrataProfile)] = [:]
         for (relative, entitlements) in signed {
-            let own = entitlements["application-identifier"] as? String ?? signed[""]?["application-identifier"] as? String
+            let own = entitlements["application-identifier"] as? String
             guard let appID = own, appID.hasPrefix(team.identifier + ".") else {
                 throw StrataAddonError("Strata is installed with a different Apple ID (team \(mainProfile.applicationIdentifier.prefix(10))). Sign in with that one.")
             }
             let previous = relative.isEmpty ? mainProfile : StrataProfile(file: bundle.appendingPathComponent(relative + "/embedded.mobileprovision")) ?? mainProfile
+            guard StrataProfile.allows(previous.applicationIdentifier, appID) else { throw StrataAddonError("An installed extension's profile could not be verified. Nothing was installed.") }
             bundles[relative] = (String(appID.dropFirst(team.identifier.count + 1)), entitlements, previous)
         }
 
@@ -308,9 +322,9 @@ extension StrataAppleAccount {
             }
             let missing = { (profile: StrataProfile) in users.flatMap { profile.missing(signed: $0.entitlements, previous: $0.previous) } }
             var profile = try await freshProfile(id, always: false, session: session, team: team)
+            let previousExpiry = max(users.map(\.previous.expiration).max() ?? .distantPast,
+                                     StrataRefreshExpiry.installedExpiry() ?? .distantPast)
             if forceRefresh {
-                let previousExpiry = max(users.map(\.previous.expiration).max() ?? .distantPast,
-                                         StrataRefreshExpiry.installedExpiry() ?? .distantPast)
                 if profile.expiration <= previousExpiry.addingTimeInterval(60) {
                     profile = try await freshProfile(id, always: true, session: session, team: team)
                 }
@@ -334,6 +348,7 @@ extension StrataAppleAccount {
             guard profile.applicationIdentifier == team.identifier + "." + identifier else { throw StrataAddonError("Apple's new profile is for another App ID, so it wasn't installed.") }
             guard StrataThisDevice.isListed(in: profile.devices) else { throw StrataAddonError("Apple's new profile doesn't list this iPhone, so it wasn't installed.") }
             guard profile.expiration > Date() else { throw StrataAddonError("Apple's new profile has already expired. Check this iPhone's date.") }
+            if forceRefresh, profile.expiration <= previousExpiry.addingTimeInterval(60) { throw StrataAddonError("The final profile from Apple did not extend the installed expiry. Nothing was installed.") }
             profiles[identifier] = profile
         }
         return RenewalPlan(session: session, team: team, bundles: bundles, profiles: profiles, registered: registered)
@@ -342,19 +357,31 @@ extension StrataAppleAccount {
     /// Renews Strata's signature. `interactive` also allows signing Strata again, which closes it.
     /// Returns one plain sentence for the screen or the Shortcut.
     func renew(interactive: Bool, report: @escaping @MainActor (String, Double) -> Void) async throws -> String {
+        try Task.checkCancellation()
         let tunnel = try Tunnel.configured()
         // An earlier attempt got everything from Apple but couldn't reach the iPhone's own address.
         if let prepared = StrataPreparedRefresh.current(), !interactive || StrataIdentity.pending() == nil {
             return try await installPrepared(prepared, tunnel: tunnel, report: report)
         }
+        if StrataNativeRefreshBridge.preparedOnly {
+            throw StrataAddonError("There is no matching prepared refresh. Start the first Shortcut step again.")
+        }
         let plan = try await planRenewal(forceRefresh: true, report: report)
         let bundle = Bundle.main.bundleURL, bundles = plan.bundles, profiles = plan.profiles
 
-        // A signature contains its certificate, so the certificate Strata is signed with is one found in its executable.
+        // A missing/unreadable signing leaf is not evidence that a certificate changed.
         let listed = bundles.mapValues { profiles[$0.appID]?.certificates ?? [] }
-        let sameCertificate = await Task.detached(priority: .userInitiated) {
-            listed.allSatisfy { relative, certificates in StrataSelfRefresh.bundle(relative, inApp: bundle, isSignedWithAnyOf: certificates) }
+        let sameCertificate = try await Task.detached(priority: .userInitiated) {
+            var matches = true
+            for (relative, certificates) in listed {
+                guard let leaf = StrataSelfRefresh.installedSigningCertificate(bundle: relative, inApp: bundle) else {
+                    throw StrataAddonError("Strata's installed signing certificate couldn't be verified. Nothing was installed or re-signed.")
+                }
+                if !StrataProfileRenewalPolicy.listsCertificate(leaf, in: certificates) { matches = false }
+            }
+            return matches
         }.value
+        try Task.checkCancellation()
         let pending = StrataIdentity.pending().flatMap { plan.covers($0) ? $0 : nil }
 
         if sameCertificate && (pending == nil || !interactive) {
@@ -362,9 +389,14 @@ extension StrataAppleAccount {
             let others = await prepareHomeScreenApps(plan: plan) { report($0, 0.25) }
             try Task.checkCancellation()
             let list = Array(profiles.values)
+            guard let embedded = bundles[""]?.previous, let expiry = list.map(\.expiration).min() else {
+                throw StrataAddonError("Strata's current profile could not be identified. Nothing was installed.")
+            }
             let prepared = StrataPreparedRefresh(profiles: list.map(\.data), homeApps: others.apps, notes: others.problems,
-                                                 expires: list.map(\.expiration).min() ?? Date(), made: Date(), folder: Self.installFolder)
-            prepared.save()
+                                                 expires: expiry, made: Date(), folder: Self.installFolder, embeddedUUID: embedded.uuid,
+                                                 teamID: plan.team.identifier, signedAppIDs: Set(list.map(\.applicationIdentifier)))
+            try prepared.checkCurrent()
+            try prepared.checkpoint()
             return try await installPrepared(prepared, tunnel: tunnel, report: report)
         }
 
@@ -373,7 +405,12 @@ extension StrataAppleAccount {
             throw StrataAddonError("The certificate Strata is signed with isn't valid any more, and this iPhone has no other one. Tap Create a certificate, then refresh again.")
         }
         guard !StrataAutoRefresh.shared.mobileOnly else { throw StrataAddonError("Strata has to be signed again completely this time, which needs Wi-Fi. Connect to Wi-Fi with \(StrataVPN.name) on, then refresh again.") }
-        _ = await renewHomeScreenApps(plan: plan, tunnel: tunnel) { report($0, 0.25) }   // Strata closes at the end of this
+        try Task.checkCancellation()
+        let problems = await renewHomeScreenApps(plan: plan, tunnel: tunnel) { report($0, 0.25) }
+        try Task.checkCancellation()
+        guard problems.isEmpty else {
+            throw StrataAddonError("Home Screen app refresh did not finish, so Strata was not replaced. " + problems.joined(separator: " "))
+        }
         report("Signing a copy of Strata on this iPhone…", 0.3)
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("StrataRefresh", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: work) }
@@ -386,7 +423,7 @@ extension StrataAppleAccount {
         }.value
         try Task.checkCancellation()
         try await replaceStrata(with: ipa, profile: plan.mainProfile?.uuid, tunnel: tunnel) { report($0, 0.4 + $1 * 0.6) }
-        return "Strata was signed again. Close it and open it once more."
+        throw StrataReplacementPending()   // Only finishReinstall() can confirm the new copy actually launched.
     }
 
     /// The folder iOS keeps this copy of Strata in. Every installation gets a new one.
@@ -395,32 +432,27 @@ extension StrataAppleAccount {
         for key in ["StrataReinstallUUID", "StrataUpdatedFrom", "StrataReplacedFolder", "StrataReplaceStarted"] { LCUtils.appGroupUserDefault.removeObject(forKey: key) }
     }
     /// Installs a signed Strata over this one. iOS doesn't replace an app that is on the screen (seen on iOS 27), so
-    /// once iOS has the package Strata goes to the Home Screen, and closes itself if iOS still hasn't done it.
+    /// ask the user to return to the Home Screen only after positive installation-proxy progress. Never exit on upload.
     func replaceStrata(with ipa: URL, profile: String?, updatedFrom: String? = nil, tunnel: Tunnel, report: @escaping @MainActor (String, Double) -> Void) async throws {
+        try Task.checkCancellation()
+        guard let profile, !profile.isEmpty else { throw StrataAddonError("The expected replacement profile is missing; nothing was installed.") }
         let defaults = LCUtils.appGroupUserDefault
         defaults.set(profile, forKey: "StrataReinstallUUID"); defaults.set(updatedFrom, forKey: "StrataUpdatedFrom")
         defaults.set(Self.installFolder, forKey: "StrataReplacedFolder"); defaults.set(Date(), forKey: "StrataReplaceStarted")
-        var leaving: Task<Void, Never>?
-        defer { leaving?.cancel() }
+        var installerAcknowledged = false
         do {
             try await install(ipa, replacingStrata: true, tunnel: tunnel) { step, fraction in
-                guard fraction >= 0.5 else { report(step, fraction); return }
-                guard leaving == nil else { return }
-                leaving = Task { @MainActor in
-                    do {
-                        for left in stride(from: 6, to: 0, by: -1) {
-                            report("Strata goes to the Home Screen in \(left) s so that iOS can replace it. Wait about 30 seconds there, then open Strata again.", 0.5)
-                            try await Task.sleep(nanoseconds: 1_000_000_000)
-                        }
-                        defaults.synchronize()
-                        UIApplication.shared.perform(NSSelectorFromString("suspend"))
-                        try await Task.sleep(nanoseconds: 25_000_000_000)
-                        // Cancelled as soon as iOS answers. The package is already with iOS, which finishes without Strata.
-                        exit(0)
-                    } catch {}
-                }
+                // Upload ends at exactly 0.5. Only positive progress from installation_proxy is an acknowledgement.
+                if fraction > 0.5 { installerAcknowledged = true }
+                if installerAcknowledged {
+                    report("iOS is installing Strata. Return to the Home Screen, then reopen Strata to verify the replacement.", fraction)
+                } else { report(step, fraction) }
             }
-        } catch { Self.forgetReplacement(); throw error }
+        } catch {
+            // A transport failure does not necessarily mean the installer rejected the request.
+            // Keep the expected identity for launch reconciliation; never suspend or exit on upload.
+            throw error
+        }
     }
 
     /// At launch: when the Strata that is running is the one just signed here, start using its certificate for the
@@ -482,11 +514,23 @@ extension StrataAppleAccount {
     }
 }
 
+struct StrataReplacementPending: LocalizedError {
+    var errorDescription: String? { "iOS accepted the replacement. Return to the Home Screen and reopen Strata to verify it." }
+}
+
 // MARK: - Entry point for the Shortcut (called by name from SideStoreSupport)
 
 @objc(StrataNativeRefreshBridge)
 @MainActor final class StrataNativeRefreshBridge: NSObject {
     private static var operation: Task<Void, Never>?
+    static var isRunning: Bool { operation != nil }
+    @TaskLocal static var preparedOnly = false
+    private static func ownOperation() { LCUtils.appGroupUserDefault.set(Int(getpid()), forKey: "StrataRefreshBridgeOwnerPID") }
+    private static func releaseOperation() {
+        operation = nil
+        let defaults = LCUtils.appGroupUserDefault
+        if defaults.integer(forKey: "StrataRefreshBridgeOwnerPID") == Int(getpid()) { defaults.removeObject(forKey: "StrataRefreshBridgeOwnerPID") }
+    }
     /// Signed in and paired, so a refresh can run without a screen.
     @objc static func isReady() -> Bool {
         StrataSavedSession.load() != nil && FileManager.default.fileExists(atPath: LiveBoardBuiltInJIT.pairingURL.path)
@@ -495,8 +539,10 @@ extension StrataAppleAccount {
     @objc(refreshWithCompletion:)
     static func refresh(completion: @escaping (String, Bool) -> Void) {
         guard operation == nil, !StrataAppleAccount.shared.refreshing else { completion("A Strata refresh is already running.", true); return }
+        let finishOnly = LCUtils.appGroupUserDefault.string(forKey: "StrataShortcutRefreshPhase") == "finishRunning"
+        ownOperation()
         operation = Task { @MainActor in
-            defer { operation = nil }
+            defer { releaseOperation() }
             do {
                 // A Shortcut may have turned mobile data off just now, and that news takes a moment to arrive.
                 await StrataAutoRefresh.shared.networkKnown()
@@ -504,7 +550,10 @@ extension StrataAppleAccount {
                     for _ in 0..<12 where StrataAutoRefresh.shared.mobileOnly { try await Task.sleep(nanoseconds: 500_000_000) }
                 }
                 StrataRefreshLog.add("second step: start, mobile data only \(StrataAutoRefresh.shared.mobileOnly), VPN \(StrataAutoRefresh.vpnConnected()), prepared \(StrataPreparedRefresh.current() != nil)")
-                let message = try await StrataAppleAccount.shared.runRefresh(interactive: false)
+                try Task.checkCancellation()
+                let message = try await $preparedOnly.withValue(finishOnly) {
+                    try await StrataAppleAccount.shared.runRefresh(interactive: false)
+                }
                 try Task.checkCancellation()
                 StrataRefreshLog.add("second step: DONE")
                 StrataAutoRefresh.shared.refreshedElsewhere(message)
@@ -520,9 +569,19 @@ extension StrataAppleAccount {
         if prepared == nil && preparing == nil {
             guard operation == nil, !StrataAppleAccount.shared.refreshing else { completion("FAILED", "A Strata refresh is already running."); return }
             let id = UUID(); preparing = id
-            let background = UIApplication.shared.beginBackgroundTask(withName: "Strata refresh", expirationHandler: nil)
+            var background: UIBackgroundTaskIdentifier = .invalid
+            let endBackground: @MainActor () -> Void = {
+                if background != .invalid { UIApplication.shared.endBackgroundTask(background); background = .invalid }
+            }
+            background = UIApplication.shared.beginBackgroundTask(withName: "Strata refresh") {
+                Task { @MainActor in
+                    if preparing == id { operation?.cancel() }
+                    endBackground()   // do not retain an expired assertion while a native service unwinds
+                }
+            }
+            ownOperation()
             operation = Task { @MainActor in
-                defer { operation = nil }
+                defer { releaseOperation() }
                 var result: (String, String)
                 do {
                     await StrataAutoRefresh.shared.networkKnown()
@@ -535,21 +594,23 @@ extension StrataAppleAccount {
                 catch let error as StrataMobileDataError { result = ("MOBILE", error.localizedDescription) }
                 catch let error as StrataWaitsForWiFi { result = ("WAIT", error.localizedDescription) }
                 catch { StrataAutoRefresh.shared.schedule(); result = ("FAILED", error.localizedDescription) }
-                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+                endBackground()
                 guard preparing == id else { return }   // given up on in the meantime
                 StrataRefreshLog.add("shortcut: \(result.0)" + (result.0 == "FAILED" ? " " + result.1 : ""))
-                prepared = result; preparing = nil
+                prepared = (id, result); preparing = nil
             }
         }
         // iOS stops a Shortcut step after about 30 seconds. The work goes on, and the Shortcut's next step asks again.
+        guard let expected = preparing ?? prepared?.id else { completion("FAILED", "The previous refresh was cancelled."); return }
         Task { @MainActor in
-            for _ in 0..<80 where prepared == nil && preparing != nil { try? await Task.sleep(nanoseconds: 250_000_000) }
-            if let prepared { completion(prepared.0, prepared.1) }
-            else { completion("MORE", "Still working…") }
+            for _ in 0..<80 where preparing == expected && prepared == nil { try? await Task.sleep(nanoseconds: 250_000_000) }
+            if let value = prepared, value.id == expected { completion(value.result.0, value.result.1) }
+            else if preparing == expected { completion("MORE", "Still working…") }
+            else { completion("FAILED", "This refresh was cancelled or superseded.") }
         }
     }
     private static var preparing: UUID?
-    private static var prepared: (String, String)?
+    private static var prepared: (id: UUID, result: (String, String))?
     /// A new run of the Shortcut starts from the beginning.
     @objc static func forgetPreparation() { prepared = nil }
     @objc static func vpnConnected() -> Bool { StrataAutoRefresh.vpnConnected() }

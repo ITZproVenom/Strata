@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Combine
 
 @MainActor
@@ -11,10 +12,43 @@ enum LiveBoardBuiltInJIT {
     static func importPairing(_ url: URL) throws {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        // Never map an entire arbitrary Files selection into memory.
+        var data = Data()
+        while data.count < 2_000_000 {
+            guard let chunk = try input.read(upToCount: min(65_536, 2_000_000 - data.count)), !chunk.isEmpty else { break }
+            data.append(chunk)
+        }
+        try savePairing(data)
+    }
+
+    /// One writer for both generated and imported pairing records. Keep the
+    /// established path (also used by the native host) and old valid record
+    /// until the new record is protected and ready for an atomic replacement.
+    static func savePairing(_ data: Data) throws {
         try StrataPairingRecord.validate(data)
-        try FileManager.default.createDirectory(at: pairingURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: pairingURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let fm = FileManager.default
+        var directory = pairingURL.deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        let attributes = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard attributes.isDirectory == true, attributes.isSymbolicLink == false else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try fm.setAttributes([.posixPermissions: 0o700, .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                             ofItemAtPath: directory.path)
+        var excluded = URLResourceValues()
+        excluded.isExcludedFromBackup = true
+        try directory.setResourceValues(excluded)
+        var staged = directory.appendingPathComponent(".pairing-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: staged) }
+        try data.write(to: staged, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+        try staged.setResourceValues(excluded)
+        guard rename(staged.path, pairingURL.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
     static func enable(pid: Int32 = getpid(), script: String?, operation: String = "enable", onGuestAttached: (() -> Void)? = nil, progress: @escaping (String) -> Void) async -> Bool {
         var recentMessages: [String] = []

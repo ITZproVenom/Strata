@@ -5,8 +5,65 @@ import UserNotifications
 import UIKit
 
 @available(iOS 17, *)
-private enum StrataShortcutRefreshState {
+fileprivate enum StrataShortcutRefreshState {
     static var defaults: UserDefaults { UserDefaults(suiteName: LCSharedUtils.appGroupID()) ?? .standard }
+    static let phaseKey = "StrataShortcutRefreshPhase", untilKey = "StrataShortcutRefreshRunningUntil"
+    static func liveOwner(_ key: String) -> Bool {
+        guard let pid = Int32(exactly: defaults.integer(forKey: key)), pid > 0 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
+    }
+    static var uiBusy: Bool {
+        liveOwner("StrataRefreshUIOwnerPID") || defaults.double(forKey: "StrataNativeRefreshRunningUntil") >= Date().timeIntervalSince1970
+    }
+    static var runningUntil: TimeInterval {
+        if uiBusy || liveOwner("StrataRefreshBridgeOwnerPID") { return Date.distantFuture.timeIntervalSince1970 }
+        return defaults.double(forKey: untilKey)
+    }
+    static var phase: String? {
+        guard defaults.double(forKey: untilKey) > Date().timeIntervalSince1970 else { return nil }
+        return defaults.string(forKey: phaseKey)
+    }
+    static func setPhase(_ value: String, seconds: Double) {
+        defaults.set(value, forKey: phaseKey)
+        defaults.set(Date().timeIntervalSince1970 + seconds, forKey: untilKey)
+    }
+
+    // The intents invoke the native bridge in the launcher process on its main actor.
+    // Use identity, not just a timestamp, for a live call; TTLs bound abandoned handoffs.
+    enum Step { case direct, scheduled, prepare, finish }
+    @MainActor private static var owner: UUID?
+    @MainActor private static var pollPending = false   // cached native result is process-local
+    @MainActor static func claim(_ step: Step, limit: Double) -> UUID? {
+        guard !Task.isCancelled, owner == nil, !uiBusy else { return nil }
+        let current = phase, bridgeActive = liveOwner("StrataRefreshBridgeOwnerPID")
+        let polling = step == .prepare && current == "poll" && pollPending
+        guard !bridgeActive || (polling && defaults.integer(forKey: "StrataRefreshBridgeOwnerPID") == Int(getpid())) else { return nil }
+        let idle = runningUntil < Date().timeIntervalSince1970
+        switch step {
+        case .direct: guard idle else { return nil }
+        case .scheduled: guard current == "gate" || due() else { return nil }
+        case .prepare: guard current == "gate" || polling || due() else { return nil }
+        case .finish:
+            guard current == "mobile", defaults.double(forKey: "StrataPreparedRefreshUntil") > Date().timeIntervalSince1970 else { return nil }
+        }
+        if step == .prepare && !polling { StrataNativeRefreshLink.forgetPreparation() }
+        pollPending = false
+        let id = UUID(); owner = id
+        setPhase(step == .finish ? "finishRunning" : "running", seconds: limit + 30)
+        defaults.set(Date(), forKey: "StrataRefreshLastAttempt")
+        defaults.set("Refreshing through Shortcuts…", forKey: "StrataRefreshStatus")
+        return id
+    }
+    @MainActor static func release(_ id: UUID, next: String? = nil) {
+        guard owner == id else { return }
+        owner = nil; pollPending = next == "poll"
+        defaults.removeObject(forKey: "StrataPreparingUntil")  // old builds
+        if let next {
+            setPhase(next, seconds: next == "poll" ? 90 : 60)
+        } else {
+            for key in [phaseKey, untilKey, "StrataRefreshRequestedUntil"] { defaults.removeObject(forKey: key) }
+        }
+    }
     /// For the checklist: a run that was started in Strata doesn't show that the daily automation works.
     static func noteAutomation() {
         if defaults.double(forKey: "StrataRefreshRequestedUntil") < Date().timeIntervalSince1970 { defaults.set(Date(), forKey: "StrataAutomationLastRun") }
@@ -20,7 +77,7 @@ private enum StrataShortcutRefreshState {
             nextDue: d.object(forKey: "StrataRefreshNextDue") as? Date,
             preparedUntil: d.double(forKey: "StrataPreparedRefreshUntil"),
             requestedUntil: d.double(forKey: "StrataRefreshRequestedUntil"),
-            runningUntil: max(d.double(forKey: "StrataShortcutRefreshRunningUntil"), d.double(forKey: "StrataNativeRefreshRunningUntil")), now: now)
+            runningUntil: StrataShortcutRefreshState.runningUntil, now: now)
     }
 }
 
@@ -41,18 +98,34 @@ private enum StrataShortcutRefreshState {
 @available(iOS 17, *)
 @MainActor enum StrataNativeRefresh {
     static func run(limit: Double = 120) async -> (String, Bool) {
-        // An attempt stuck in the connection can't be interrupted, but the Shortcut has to go on: mobile data may be off.
+        await run(limit: limit, step: .direct) ?? ("No refresh started: another operation is active.", true)
+    }
+    fileprivate static func run(limit: Double, step: StrataShortcutRefreshState.Step) async -> (String, Bool)? {
+        guard let id = StrataShortcutRefreshState.claim(step, limit: limit) else {
+            return nil
+        }
+        // Return on deadline so the Shortcut can restore mobile data. The native completion,
+        // not the timeout, releases this call's ownership and allows a later refresh.
         var waiting: CheckedContinuation<(String, Bool), Never>?
-        @MainActor func answer(_ message: String, _ failed: Bool) { waiting?.resume(returning: (message, failed)); waiting = nil }
+        @MainActor func answer(_ message: String, _ failed: Bool) {
+            let continuation = waiting; waiting = nil
+            continuation?.resume(returning: (message, failed))
+        }
         let deadline = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000)) } catch { return }
+            guard waiting != nil else { return }
             StrataNativeRefreshLink.cancel()
-            answer("The refresh timed out. Strata tries again later.", true)
+            answer("Timed out waiting for Strata. A device operation may still be finishing; check the installed expiry before retrying.", true)
         }
         defer { deadline.cancel() }
         return await withCheckedContinuation { continuation in
             waiting = continuation
-            StrataNativeRefreshLink.refresh { message, failed in Task { @MainActor in answer(message, failed) } }
+            StrataNativeRefreshLink.refresh { message, failed in
+                Task { @MainActor in
+                    StrataShortcutRefreshState.release(id)
+                    answer(message, failed)
+                }
+            }
         }
     }
 }
@@ -67,7 +140,7 @@ public struct StrataRefreshDueIntent: AppIntent {
         StrataShortcutRefreshState.noteAutomation()
         guard StrataShortcutRefreshState.due() else { return .result(value: false) }
         let allowed = await StrataAutomationNetwork.allowed()
-        return .result(value: allowed)
+        return .result(value: allowed && StrataShortcutRefreshState.due())
     }
 }
 
@@ -79,16 +152,14 @@ public struct StrataScheduledRefreshIntent: AppIntent {
     public init() {}
     @MainActor public func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let d = StrataShortcutRefreshState.defaults
-        guard StrataShortcutRefreshState.due() else { return .result(value: "Skipped: Strata refresh is not due, disabled or recently attempted.") }
+        guard StrataShortcutRefreshState.phase == "gate" || StrataShortcutRefreshState.due() else { return .result(value: "Skipped: Strata refresh is not due, disabled or recently attempted.") }
         guard await StrataAutomationNetwork.allowed() else { return .result(value: "Skipped: waiting for Wi-Fi; cellular attempts are disabled or network status is unavailable.") }
-        guard StrataShortcutRefreshState.due() else { return .result(value: "Skipped: another refresh started while checking the network.") }
+        guard StrataShortcutRefreshState.phase == "gate" || StrataShortcutRefreshState.due() else { return .result(value: "Skipped: another refresh started while checking the network.") }
         guard StrataNativeRefreshLink.isAvailable() else { return .result(value: "Skipped: an added app is open in Strata. Go back to Strata's Home first.") }
         guard StrataNativeRefreshLink.isReady() else { return .result(value: "Failed: sign in and pair under Strata's Apple Account & Signing first.") }
-        d.set(Date(), forKey: "StrataRefreshLastAttempt")
-        d.set(Date().timeIntervalSince1970 + 150, forKey: "StrataShortcutRefreshRunningUntil")
-        d.set("Refreshing through Shortcuts…", forKey: "StrataRefreshStatus")
-        defer { d.removeObject(forKey: "StrataShortcutRefreshRunningUntil") }
-        let (message, failed) = await StrataNativeRefresh.run()
+        guard let (message, failed) = await StrataNativeRefresh.run(limit: 120, step: .scheduled) else {
+            return .result(value: "Skipped: another refresh started or the scheduled request expired.")
+        }
         let result = failed ? "Failed: " + message : message
         if !failed { d.set(Date(), forKey: "StrataRefreshLastSuccess") }
         d.set(result, forKey: "StrataRefreshStatus")
@@ -107,7 +178,7 @@ public struct StrataVPNCanDisconnectIntent: AppIntent {
         let owner = Int32(d.integer(forKey: "StrataJITVPNOwnerPID"))
         let alive = owner > 0 && (kill(owner, 0) == 0 || errno == EPERM)
         return .result(value: StrataAutomationPolicy.mayDisconnect(jitProcessAlive: alive,
-            jitUntil: d.double(forKey: "StrataJITVPNActiveUntil"), refreshUntil: max(d.double(forKey: "StrataShortcutRefreshRunningUntil"), d.double(forKey: "StrataNativeRefreshRunningUntil")), now: Date(timeIntervalSince1970: now)))
+            jitUntil: d.double(forKey: "StrataJITVPNActiveUntil"), refreshUntil: StrataShortcutRefreshState.runningUntil, now: Date(timeIntervalSince1970: now)))
     }
 }
 
@@ -146,7 +217,12 @@ public struct StrataRefreshTextGateIntent: AppIntent {
         let d = StrataShortcutRefreshState.defaults
         StrataShortcutRefreshState.noteAutomation()
         // Nothing to connect for while an added app has Strata's place, or before the one-time setup.
+        let networkAllowed = await StrataAutomationNetwork.allowed()
         let now = Date()
+        guard StrataShortcutRefreshState.runningUntil < now.timeIntervalSince1970 else {
+            StrataNativeRefreshLink.log("shortcut: skipped, another refresh is active")
+            return .result(value: "SKIP")
+        }
         let byHand = StrataAutomationPolicy.byHand(unlocked: UIApplication.shared.isProtectedDataAvailable, wireGuard: d.string(forKey: "StrataVPNApp") == "WireGuard",
                                                    requestedUntil: d.double(forKey: "StrataRefreshRequestedUntil"), now: now)
         StrataShortcutNotice.begin(byHand: byHand)
@@ -157,20 +233,18 @@ public struct StrataRefreshTextGateIntent: AppIntent {
         }
         guard StrataNativeRefreshLink.isAvailable() else { return .result(value: skip("an added app is open in Strata, go back to Strata's Home first")) }
         guard StrataNativeRefreshLink.isReady() else { return .result(value: skip("sign in and pair under Settings › Apple Account & Signing in Strata first")) }
+        guard networkAllowed else { return .result(value: skip("it waits for Wi-Fi, because mobile data is turned off in Strata's Refresh settings")) }
         switch StrataAutomationPolicy.start(due: StrataShortcutRefreshState.due(), unlocked: byHand, success: d.object(forKey: "StrataRefreshLastSuccess") as? Date,
-                                            runningUntil: max(d.double(forKey: "StrataShortcutRefreshRunningUntil"), d.double(forKey: "StrataNativeRefreshRunningUntil")), now: now) {
-        case .run: d.set(now.timeIntervalSince1970 + 120, forKey: "StrataRefreshRequestedUntil")   // so that the next steps agree
+                                            runningUntil: StrataShortcutRefreshState.runningUntil, now: now) {
+        case .run:
+            StrataShortcutRefreshState.setPhase("gate", seconds: 120)
+            d.set(now.timeIntervalSince1970 + 120, forKey: "StrataRefreshRequestedUntil")
         case .fresh: return .result(value: skip("it was refreshed less than 6 hours ago"))
         case .busy: return .result(value: skip("another refresh is running"))
         case .notDue: return .result(value: skip("no refresh is due yet"))
         }
-        StrataNativeRefreshLink.forgetPreparation(); d.removeObject(forKey: "StrataPreparingUntil")
         // A VPN that was on before the Shortcut stays on after it.
         d.set(StrataNativeRefreshLink.vpnConnected(), forKey: "StrataVPNConnectedBefore")
-        guard await StrataAutomationNetwork.allowed() else {
-            d.removeObject(forKey: "StrataRefreshRequestedUntil")
-            return .result(value: skip("it waits for Wi-Fi, because mobile data is turned off in Strata's Refresh settings"))
-        }
         return .result(value: "RUN")
     }
 }
@@ -185,7 +259,7 @@ public struct StrataDisconnectTextGateIntent: AppIntent {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [StrataMobileDataNotice.identifier])
         let owner = Int32(d.integer(forKey: "StrataJITVPNOwnerPID"))
         let alive = owner > 0 && (kill(owner, 0) == 0 || errno == EPERM)
-        let safe = StrataAutomationPolicy.mayDisconnect(jitProcessAlive: alive, jitUntil: d.double(forKey: "StrataJITVPNActiveUntil"), refreshUntil: max(d.double(forKey: "StrataShortcutRefreshRunningUntil"), d.double(forKey: "StrataNativeRefreshRunningUntil")), connectedBefore: d.bool(forKey: "StrataVPNConnectedBefore"), now: Date(timeIntervalSince1970: now))
+        let safe = StrataAutomationPolicy.mayDisconnect(jitProcessAlive: alive, jitUntil: d.double(forKey: "StrataJITVPNActiveUntil"), refreshUntil: StrataShortcutRefreshState.runningUntil, connectedBefore: d.bool(forKey: "StrataVPNConnectedBefore"), now: Date(timeIntervalSince1970: now))
         return .result(value: safe ? "RUN" : "SKIP")
     }
 }
@@ -213,25 +287,25 @@ public struct StrataPrepareRefreshIntent: AppIntent {
     public init() {}
     @MainActor public func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let d = StrataShortcutRefreshState.defaults
-        // The Shortcut asks up to three times, because one step may only take about 30 seconds.
-        let again = d.double(forKey: "StrataPreparingUntil") > Date().timeIntervalSince1970
-        guard again || StrataShortcutRefreshState.due(), await StrataAutomationNetwork.allowed(), StrataNativeRefreshLink.isAvailable(), StrataNativeRefreshLink.isReady() else { return .result(value: "STOP") }
-        d.set(Date(), forKey: "StrataRefreshLastAttempt")
-        d.set(Date().timeIntervalSince1970 + 90, forKey: "StrataShortcutRefreshRunningUntil")
-        d.set(Date().timeIntervalSince1970 + 90, forKey: "StrataPreparingUntil")
-        d.set("Refreshing through Shortcuts…", forKey: "StrataRefreshStatus")
+        // Revalidate after the asynchronous network check. Only an outstanding poll
+        // may join its native preparation; it cannot start a second operation.
+        guard await StrataAutomationNetwork.allowed(), StrataNativeRefreshLink.isAvailable(), StrataNativeRefreshLink.isReady(),
+              let id = StrataShortcutRefreshState.claim(.prepare, limit: 60) else { return .result(value: "STOP") }
         let (outcome, message) = await withCheckedContinuation { continuation in
             StrataNativeRefreshLink.prepare { outcome, message in continuation.resume(returning: (outcome, message)) }
         }
         d.set(outcome == "FAILED" ? "Refresh failed: " + message : message, forKey: "StrataRefreshStatus")
-        if outcome == "MORE" { return .result(value: "MORE") }
+        if outcome == "MORE" {
+            StrataShortcutRefreshState.release(id, next: "poll")
+            return .result(value: "MORE")
+        }
         if outcome == "MOBILE" {
             // Strata itself stays out of it until the second step.
-            d.set(Date().timeIntervalSince1970 + 60, forKey: "StrataShortcutRefreshRunningUntil")
+            StrataShortcutRefreshState.release(id, next: "mobile")
             StrataMobileDataNotice.plan()
             return .result(value: "MOBILE")
         }
-        d.removeObject(forKey: "StrataShortcutRefreshRunningUntil"); d.removeObject(forKey: "StrataRefreshRequestedUntil")
+        StrataShortcutRefreshState.release(id)
         StrataShortcutNotice.show(outcome == "DONE" ? "Strata is refreshed" : outcome == "WAIT" ? "Strata waits for Wi-Fi" : "Strata wasn't refreshed", message)
         return .result(value: outcome == "DONE" ? "DONE" : "STOP")
     }
@@ -245,10 +319,10 @@ public struct StrataFinishRefreshIntent: AppIntent {
     public init() {}
     @MainActor public func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let d = StrataShortcutRefreshState.defaults
-        d.set(Date().timeIntervalSince1970 + 60, forKey: "StrataShortcutRefreshRunningUntil")
-        defer { d.removeObject(forKey: "StrataShortcutRefreshRunningUntil"); d.removeObject(forKey: "StrataRefreshRequestedUntil") }
         guard StrataNativeRefreshLink.isAvailable(), StrataNativeRefreshLink.isReady() else { return .result(value: "Skipped: Strata isn't ready.") }
-        let (message, failed) = await StrataNativeRefresh.run(limit: 25)
+        guard let (message, failed) = await StrataNativeRefresh.run(limit: 25, step: .finish) else {
+            return .result(value: "Skipped: no current prepared handoff, or another refresh is running.")
+        }
         let result = failed ? "Refresh failed: " + message : message
         d.set(result, forKey: "StrataRefreshStatus")
         StrataShortcutNotice.show(failed ? "Strata wasn't refreshed" : "Strata is refreshed", message)

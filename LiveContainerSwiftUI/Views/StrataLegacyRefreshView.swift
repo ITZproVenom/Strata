@@ -1,47 +1,59 @@
 import SwiftUI
 
-/// Discover installed, same-team apps from the device rather than relying on the
-/// in-memory list created by Strata. An installed profile is never treated as a
-/// private signing key. Ambiguous profiles are deliberately excluded.
+/// Scan is read-only. Records are returned only for installed, validated,
+/// standalone apps; the Settings picker (not discovery) controls enrollment.
 @MainActor enum StrataLegacyRefreshDiscovery {
     static func scan(team: String, tunnel: StrataAppleAccount.Tunnel) async throws
         -> (apps: [StrataHomeScreenApp], skipped: [String]) {
+        try await verified(team: team, tunnel: tunnel, only: nil)
+    }
+    static func scan(team: String, tunnel: StrataAppleAccount.Tunnel, only ids: Set<String>) async throws
+        -> (apps: [StrataHomeScreenApp], skipped: [String]) {
+        if ids.isEmpty { return ([], []) }
+        return try await verified(team: team, tunnel: tunnel, only: ids)
+    }
+    private static func verified(team: String, tunnel: StrataAppleAccount.Tunnel, only ids: Set<String>?) async throws
+        -> (apps: [StrataHomeScreenApp], skipped: [String]) {
+        try Task.checkCancellation()
         let inventory = try await Task.detached(priority: .userInitiated) {
-            try StrataSelfRefresh.legacyRefreshInventory(team: team, pairingFile: tunnel.pairing,
+            try StrataSelfRefresh.legacyRefreshInventory(team: team, only: ids, pairingFile: tunnel.pairing,
                                                          address: tunnel.address, port: tunnel.port)
         }.value
-        let profiles = (inventory["profiles"] as? [Data] ?? []).compactMap { StrataProfile(data: $0) }
-        let apps = inventory["apps"] as? [[String: Any]] ?? []
-        let host = Bundle.main.bundleIdentifier ?? ""
-        guard !host.isEmpty, apps.contains(where: { $0["id"] as? String == host }) else {
-            throw StrataAddonError("iOS didn't return Strata in the app inventory. No other apps were changed.")
+        try Task.checkCancellation()
+        guard let device = inventory["device"] as? String, StrataLegacyRefreshPolicy.deviceKey(device) != nil,
+              let host = Bundle.main.bundleIdentifier,
+              let rows = inventory["apps"] as? [[String: Any]], let data = inventory["profiles"] as? [Data] else {
+            throw StrataAddonError("The paired iPhone's identity or inventory could not be verified.")
         }
-        let prefix = team + "."
-        let groups = Dictionary(grouping: profiles.filter { $0.applicationIdentifier.hasPrefix(prefix) }) {
-            String($0.applicationIdentifier.dropFirst(prefix.count))
-        }
+        let groups = Dictionary(grouping: data.compactMap { StrataProfile(data: $0) }, by: \.applicationIdentifier)
+        let rowsByID = Dictionary(grouping: rows, by: { ($0["id"] as? String)?.lowercased() ?? "" })
         var found: [StrataHomeScreenApp] = [], skipped: [String] = []
-        for app in apps {
-            guard let id = app["id"] as? String, id != host, !id.hasPrefix(host + ".") else { continue }
-            let name = app["name"] as? String ?? id
-            guard let signed = app["entitlements"] as? [String: Any],
-                  let signedID = signed["application-identifier"] as? String,
-                  let versions = groups[id], let profile = versions.max(by: { $0.expiration < $1.expiration }),
-                  profile.certificates.count == 1, let certificate = profile.certificates.first, !certificate.isEmpty,
-                  versions.allSatisfy({ $0.certificates == [certificate] }),
-                  !profile.devices.isEmpty, StrataThisDevice.isListed(in: profile.devices),
-                  StrataLegacyRefreshPolicy.canEnroll(bundleID: id, team: team, profileAppID: profile.applicationIdentifier,
-                    signedAppID: signedID, certificateCount: profile.certificates.count, certificateIdentified: true,
-                    isUserApp: app["type"] as? String == "User",
-                    hasRelatedProfiles: groups.keys.contains { $0.hasPrefix(id + ".") },
-                    isTracked: false, hostID: host),
-                  profile.missing(signed: signed, previous: profile).isEmpty else {
+        for row in rows {
+            guard let id = row["id"] as? String, ids?.contains(id) != false else { continue }
+            let name = row["name"] as? String ?? id
+            // The native bridge emits a leaf and entitlements together only after
+            // checking the code signature and a complete, extension-free bundle tree.
+            guard rowsByID[id.lowercased()]?.count == 1, let leaf = row["certificate"] as? Data,
+                  let signed = row["entitlements"] as? [String: Any],
+                  let appID = signed["application-identifier"] as? String,
+                  let bytes = try? PropertyListSerialization.data(fromPropertyList: signed, format: .binary, options: 0)
+            else { skipped.append(name); continue }
+            let versions = (groups[appID] ?? []).filter { profile in
+                UUID(uuidString: profile.uuid) != nil &&
+                StrataLegacyRefreshPolicy.canEnroll(bundleID: id, team: team, profileAppID: profile.applicationIdentifier,
+                    signedAppID: appID, verifiedLeaf: leaf, allowedCertificates: profile.certificates,
+                    pairedDeviceID: device, profileDevices: profile.devices, hostID: host) &&
+                signed.allSatisfy { StrataProfile.allows(profile.entitlements[$0.key], $0.value) }
+            }
+            guard let latest = versions.map(\.expiration).max() else { skipped.append(name); continue }
+            let newest = versions.filter { $0.expiration == latest }
+            guard let profile = newest.first, newest.allSatisfy({ $0.data == profile.data }) else {
                 skipped.append(name); continue
             }
-            found.append(StrataHomeScreenApp(id: id, name: name, version: app["version"] as? String ?? "",
-                profile: profile.data, certificate: certificate, problem: nil))
+            found.append(StrataHomeScreenApp(id: id, name: name, version: row["version"] as? String ?? "",
+                profile: profile.data, certificate: leaf, problem: nil, signedEntitlements: bytes))
         }
-        return (found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }, skipped)
+        return (found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }, skipped.sorted())
     }
 }
 
@@ -63,7 +75,7 @@ struct StrataLegacyRefreshView: View {
     var body: some View {
         Form {
             Section {
-                Text("Find installed apps with a compatible development profile. Nothing is re-signed, deleted or refreshed during the scan.")
+                Text("Find installed apps with a compatible development profile. This only reads the paired iPhone. Nothing is added or refreshed until you choose it.")
                     .font(.footnote)
                 Button { Task { await scan() } } label: {
                     if scanning { HStack { ProgressView(); Text("Checking this iPhone…") } }
@@ -123,8 +135,10 @@ struct StrataLegacyRefreshView: View {
             let found = inventory.apps.filter { !tracked.contains($0.id) }.map { StrataLegacyCandidate(app: $0) }
             candidates = found.sorted { $0.app.name.localizedCaseInsensitiveCompare($1.app.name) == .orderedAscending }
             scanned = true
-            if found.isEmpty {
-                message = "No compatible apps were found. Apps with ambiguous or separate extension profiles, or hidden by iOS, cannot be imported safely. Install those again from their original IPA instead."
+            if !found.isEmpty && !inventory.skipped.isEmpty {
+                message = "\(inventory.skipped.count) other app(s) could not be verified and were not selected."
+            } else if found.isEmpty {
+                message = "No new apps could be verified. Strata skips apps with extensions and apps whose installed signature or files iOS won't let it read. Existing apps and data are left alone."
             }
         } catch { message = error.localizedDescription }
     }
