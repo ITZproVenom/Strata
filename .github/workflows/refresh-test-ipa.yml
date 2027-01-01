@@ -90,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild archive -project LiveContainer.xcodeproj -scheme LiveContainer -configuration Release \
-            -sdk iphoneos -destination 'generic/platform=iOS' -arch arm64 \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
             -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
             -derivedDataPath "$RUNNER_TEMP/derived" -archivePath "$RUNNER_TEMP/Strata.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO > "$RUNNER_TEMP/xcode-build.log" 2>&1 || {
