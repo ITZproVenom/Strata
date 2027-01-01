@@ -1,0 +1,254 @@
+name: Strata refresh test IPA (Xcode 26 fallback)
+
+on:
+  push:
+    branches: [fix/home-screen-refresh]
+
+# This produces an experimental unsigned IPA only, from the approved public
+# fork and test branch. Never publish/replace stable, upstream, or latest releases.
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-refresh-test-xcode26-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Fail closed BEFORE allocating a runner; never use private paid minutes.
+    if: github.repository == 'ITZproVenom/Strata' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/fix/home-screen-refresh' && !github.event.deleted
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    outputs:
+      artifact_id: ${{ steps.save.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      IPA_NAME: Strata-5.0.2-Refresh-Test-Xcode26-unsigned.ipa
+    steps:
+      - name: Verify pinned hosted toolchain
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_KIND" = github-hosted
+          test "$(uname -m)" = x86_64
+          test "$(xcodebuild -version)" = $'Xcode 26.6\nBuild version 17F113'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 26.5
+          xcodebuild -version
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply pinned Xcode 26 SDK compatibility patch (CI only)
+        run: |
+          set -euo pipefail
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            -o "$RUNNER_TEMP/Xcode-26.patch" \
+            https://raw.githubusercontent.com/ITZproVenom/Strata-RPC/6eed4ca002c9dfa0332100f780dff6c661719f85/Xcode-26.patch
+          (cd "$RUNNER_TEMP" && echo 'c98800c2e2c9b60c94426d85f6786cb9f1a85029edf651e8527ff4954cc1fd54  Xcode-26.patch' | shasum -a 256 -c -)
+          git apply --check "$RUNNER_TEMP/Xcode-26.patch"
+          git apply "$RUNNER_TEMP/Xcode-26.patch"
+
+      - name: Test refresh policy and sign-in request fixtures
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          xcrun swiftc -swift-version 5 LiveContainerSwiftUI/Models/StrataLegacyRefreshPolicy.swift \
+            Tests/legacy-refresh-tests/main.swift -o "$RUNNER_TEMP/refresh-tests"
+          "$RUNNER_TEMP/refresh-tests"
+          xcrun swiftc -swift-version 5 LiveContainerSwiftUI/Models/StrataProfileRenewalPolicy.swift \
+            Tests/profile-renewal-tests/main.swift -o "$RUNNER_TEMP/profile-renewal"
+          "$RUNNER_TEMP/profile-renewal"
+          bash Tests/sign-in-code-tests/run.sh
+
+      - name: Test synthetic Mach-O signature proof (host only)
+        run: |
+          set -euo pipefail
+          # Use the preinstalled Intel Homebrew OpenSSL 3.x, not the
+          # default OpenSSL. Never install new dependencies.
+          openssl_root="$(brew --prefix openssl@3)"
+          test -f "$openssl_root/include/openssl/cms.h"
+          test -f "$openssl_root/lib/libcrypto.dylib"
+          export PATH="$openssl_root/bin:$PATH"
+          openssl version | grep -E '^OpenSSL 3\.'
+          export CC="$(xcrun --sdk macosx --find clang)"
+          export STRATA_OPENSSL_CFLAGS="-I$openssl_root/include"
+          export STRATA_OPENSSL_LDFLAGS="-L$openssl_root/lib -Wl,-rpath,$openssl_root/lib"
+          python3 Tests/signature-proof-tests/run.py
+
+      - name: Restore verified build inputs
+        run: |
+          set -euo pipefail
+          test "$(git -C litehook rev-parse HEAD)" = "$(python3 -c 'import json;print(json.load(open("SUBMODULES.lock.json"))["litehook"]["commit"])')"
+          python3 Scripts/fetch-bundled-dependencies.py
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 -o "$RUNNER_TEMP/OpenSSL.zip" \
+            https://github.com/krzyzanowskim/OpenSSL/releases/download/3.6.5000/OpenSSL.xcframework.zip
+          (cd "$RUNNER_TEMP" && echo 'f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea  OpenSSL.zip' | shasum -a 256 -c -)
+          unzip -q "$RUNNER_TEMP/OpenSSL.zip" -d "$RUNNER_TEMP/openssl"
+          mv "$RUNNER_TEMP/openssl/OpenSSL.xcframework" Dependencies/OpenSSL.xcframework
+
+      - name: Archive unsigned iPhone app using the checked-in SwiftPM lock
+        run: |
+          set -euo pipefail
+          xcodebuild archive -project LiveContainer.xcodeproj -scheme LiveContainer -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -arch arm64 \
+            -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+            -derivedDataPath "$RUNNER_TEMP/derived" -archivePath "$RUNNER_TEMP/Strata.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO > "$RUNNER_TEMP/xcode-build.log" 2>&1 || {
+              tail -n 180 "$RUNNER_TEMP/xcode-build.log"; exit 1;
+            }
+          git diff --exit-code HEAD -- LiveContainer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+          app="$RUNNER_TEMP/Strata.xcarchive/Products/Applications/LiveContainer.app"
+          xcrun lipo -verify_arch arm64 "$app/LiveContainer"
+          mkdir -p "$RUNNER_TEMP/package/Payload" out
+          ditto "$app" "$RUNNER_TEMP/package/Payload/LiveContainer.app"
+          # Package only missing legacy compatibility resources from the pinned
+          # official release alongside the newly compiled app and metadata.
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            -o "$RUNNER_TEMP/Strata-official.ipa" \
+            https://github.com/huzaifahshahid71-ops/Strata/releases/download/v5.0.2/Strata-5.0.2.ipa
+          python3 Scripts/package-refresh-test.py \
+            "$RUNNER_TEMP/package/Payload/LiveContainer.app" "$RUNNER_TEMP/Strata-official.ipa"
+          (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/out/$IPA_NAME" Payload)
+
+      - name: Verify final IPA contents and record its provenance
+        run: |
+          set -euo pipefail
+          unzip -tq "out/$IPA_NAME"
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os, plistlib, zipfile
+
+          sha = os.environ["GITHUB_SHA"]
+          lock = json.loads(Path("Scripts/bundled-dependencies.json").read_text())
+          base = "Payload/LiveContainer.app/"
+          source_metadata = plistlib.loads(Path("LiveContainer/Info.plist").read_bytes())
+          required_extensions = {"JITHelper", "LaunchAppExtension", "LiveProcess", "ShareExtension"}
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+          with zipfile.ZipFile(Path("out") / os.environ["IPA_NAME"]) as ipa:
+              files = ipa.namelist()
+              require(len(files) == len(set(files)), "Duplicate archive member")
+              require(all(n == "Payload/" or n.startswith(base) for n in files), "Unexpected top-level payload")
+              require(not any(Path(n).suffix.lower() in {".mobileprovision", ".p12", ".pfx", ".p8", ".key"} for n in files), "Unexpected credential or profile")
+              def bundle(directory, expected_id=None):
+                  meta = plistlib.loads(ipa.read(directory + "Info.plist"))
+                  if expected_id:
+                      require(meta.get("CFBundleIdentifier") == expected_id, f"Wrong bundle identity: {directory}")
+                  exe = meta["CFBundleExecutable"]
+                  require(exe and "/" not in exe and ipa.getinfo(directory + exe).file_size > 0, f"Missing executable: {directory}")
+                  return meta
+              main = bundle(base, "com.kdt.livecontainer")
+              require(main.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "Not an iPhoneOS build")
+              require(main.get("DTSDKName") == "iphoneos26.5", "Unexpected SDK")
+              require(main.get("StrataMarketingVersion") == source_metadata["StrataMarketingVersion"], "Wrong source version")
+              require({"com.strata.refresh", "com.strata.refresh.processing"} <= set(main["BGTaskSchedulerPermittedIdentifiers"]), "Missing refresh task identifiers")
+              extroot = base + "PlugIns/"
+              actual = {n[len(extroot):].split("/", 1)[0] for n in files if n.startswith(extroot) and n[len(extroot):].split("/", 1)[0].endswith(".appex")}
+              require(actual == {ext + ".appex" for ext in required_extensions}, f"Unexpected extension set: {actual}")
+              for ext in sorted(required_extensions):
+                  bundle(extroot + ext + ".appex/", f"com.kdt.livecontainer.{ext}")
+              for fw in ("LiveContainerSwiftUI", "LiveContainerShared", "SideStoreSupport", "OpenSSL", "CydiaSubstrate"):
+                  bundle(base + "Frameworks/" + fw + ".framework/")
+              bundle(base + "Frameworks/InstallerCompatibility.framework/", "com.SideStore.SideStore")
+              for dylib in ("ZSign", "TweakLoader", "TestJITLess", "StrataFrameGen"):
+                  require(ipa.getinfo(base + "Frameworks/" + dylib + ".dylib").file_size > 0, f"Missing dylib: {dylib}")
+              for intent in ("RefreshAllIntent", "ViewAppIntent"):
+                  require(intent in main["INIntentsSupported"] and intent in main["NSUserActivityTypes"], f"Missing legacy intent: {intent}")
+              require("group.com.SideStore.SideStore" in main["ALTAppGroups"], "Missing installer app group")
+              for rel in ("Intents.intentdefinition", "ViewApp.intentdefinition"):
+                  require(ipa.getinfo(base + rel).file_size > 0, f"Missing intent definition: {rel}")
+              announced = json.loads(ipa.read(base + "Metadata.appintents/extract.actionsdata"))["actions"]
+              generated = json.loads(ipa.read(base + "Frameworks/SideStoreSupport.framework/Metadata.appintents/extract.actionsdata"))["actions"]
+              require({"RefreshAllIntent", "StrataScheduledRefreshIntent", "StrataPrepareRefreshIntent", "StrataFinishRefreshIntent"} <= set(generated) <= set(announced), "Generated shortcut actions weren't preserved")
+              import hashlib
+              runtime = "BundledRuntime/LiveExec32.ipa"
+              require(hashlib.sha256(ipa.read(base + runtime)).hexdigest() == lock["Resources/" + runtime], "Wrong bundled runtime")
+          print("Verified archive contents for source revision", sha)
+          PY
+          # Verify the exact packaged dylib, not the unstripped build product.
+          unzip -p "out/$IPA_NAME" Payload/LiveContainer.app/Frameworks/ZSign.dylib > "$RUNNER_TEMP/packaged-ZSign.dylib"
+          xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/packaged-ZSign.dylib"
+          xcrun nm -arch arm64 -gU "$RUNNER_TEMP/packaged-ZSign.dylib" > "$RUNNER_TEMP/zsign-exports.txt"
+          grep -E '[[:space:]]T[[:space:]]+_StrataCopyVerifiedMachOIdentity$' "$RUNNER_TEMP/zsign-exports.txt"
+          (cd out && shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+          printf 'Source: %s\nXcode: 26.6 (17F113)\niPhoneOS SDK: 26.5\nXcode-26.patch SHA256: c98800c2e2c9b60c94426d85f6786cb9f1a85029edf651e8527ff4954cc1fd54\nCompatibility IPA SHA256: e7408a55a73e4769f48afc48716e1ac7dd85b5e4eb541b8e423b20ab239b53d4\nWorkflow run: %s (attempt %s)\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > out/BUILD.txt
+
+      - name: Save verified test artifact
+        id: save
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Strata-refresh-test-xcode26-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            out/Strata-5.0.2-Refresh-Test-Xcode26-unsigned.ipa
+            out/SHA256SUMS.txt
+            out/BUILD.txt
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-test:
+    needs: build
+    if: success() && github.repository == 'ITZproVenom/Strata' && github.event_name == 'push' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/fix/home-screen-refresh' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      IPA_NAME: Strata-5.0.2-Refresh-Test-Xcode26-unsigned.ipa
+      TAG: refresh-test-xcode26-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      # An empty or multi-valued artifact ID would allow the download action to
+      # select or merge other files. Require exactly one ID from the build.
+      - name: Verify single successful build artifact
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+
+      # Pinned download-artifact v8.0.2 extracts a single artifact directly
+      # into path (artifacts.length === 1). Do not merge multiple artifacts
+      # or check out and execute source in this write job.
+      - name: Retrieve successful build artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: out
+
+      - name: Recheck artifact identity and digest
+        run: |
+          set -euo pipefail
+          cd out
+          test -f "$IPA_NAME"
+          test "$(head -n 1 BUILD.txt)" = "Source: $GITHUB_SHA"
+          test "$(cat SHA256SUMS.txt)" = "$(sha256sum "$IPA_NAME")"
+          unzip -tq "$IPA_NAME"
+
+      - name: Publish unique experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = ITZproVenom/Strata
+          test "$(gh api "repos/$GH_REPO" --jq .visibility)" = public
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/fix/home-screen-refresh" --jq .object.sha)" = "$GITHUB_SHA"
+          # Never create or reuse a stable/existing tag. Include run ID and attempt.
+          [[ "$TAG" =~ ^refresh-test-xcode26-[0-9]+-[0-9]+$ ]]
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Refusing to reuse an existing tag: $TAG" >&2
+            exit 1
+          fi
+          gh release create "$TAG" "out/$IPA_NAME" out/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Strata 5.0.2 experimental unsigned refresh test, Xcode 26.6 fallback ($TAG)" \
+            --notes "Source: $GITHUB_SHA. Built and statically verified with Xcode 26.6, iOS SDK 26.5, and the SHA-pinned SDK compatibility patch. Experimental unsigned test only; real iPhone installation and refresh are not yet verified. Back up data and sign with your own trusted sideload tool. Do not uninstall your existing Strata."

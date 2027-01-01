@@ -57,6 +57,21 @@ jobs:
           "$RUNNER_TEMP/profile-renewal"
           bash Tests/sign-in-code-tests/run.sh
 
+      - name: Test synthetic Mach-O signature proof (host only)
+        run: |
+          set -euo pipefail
+          # The standard arm64 xcode-27 image includes OpenSSL 3.x from
+          # Homebrew. Do not install dependencies or use its OpenSSL 4 default.
+          openssl_root=/opt/homebrew/opt/openssl@3
+          test -f "$openssl_root/include/openssl/cms.h"
+          test -f "$openssl_root/lib/libcrypto.dylib"
+          export PATH="$openssl_root/bin:$PATH"
+          openssl version | grep -E '^OpenSSL 3\.'
+          export CC="$(xcrun --sdk macosx --find clang)"
+          export STRATA_OPENSSL_CFLAGS="-I$openssl_root/include"
+          export STRATA_OPENSSL_LDFLAGS="-L$openssl_root/lib -Wl,-rpath,$openssl_root/lib"
+          python3 Tests/signature-proof-tests/run.py
+
       - name: Restore verified build inputs
         run: |
           set -euo pipefail
@@ -83,6 +98,13 @@ jobs:
           xcrun lipo -verify_arch arm64 "$app/LiveContainer"
           mkdir -p "$RUNNER_TEMP/package/Payload" out
           ditto "$app" "$RUNNER_TEMP/package/Payload/LiveContainer.app"
+          # Package only missing legacy compatibility resources from the pinned
+          # official release alongside the newly compiled app and metadata.
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            -o "$RUNNER_TEMP/Strata-official.ipa" \
+            https://github.com/huzaifahshahid71-ops/Strata/releases/download/v5.0.2/Strata-5.0.2.ipa
+          python3 Scripts/package-refresh-test.py \
+            "$RUNNER_TEMP/package/Payload/LiveContainer.app" "$RUNNER_TEMP/Strata-official.ipa"
           (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/out/$IPA_NAME" Payload)
 
       - name: Verify final IPA contents and record its provenance
@@ -105,7 +127,7 @@ jobs:
               files = ipa.namelist()
               require(len(files) == len(set(files)), "Duplicate archive member")
               require(all(n == "Payload/" or n.startswith(base) for n in files), "Unexpected top-level payload")
-              require(not any(n.endswith("/embedded.mobileprovision") for n in files), "Unexpected provisioning profile")
+              require(not any(Path(n).suffix.lower() in {".mobileprovision", ".p12", ".pfx", ".p8", ".key"} for n in files), "Unexpected credential or profile")
               def bundle(directory, expected_id=None):
                   meta = plistlib.loads(ipa.read(directory + "Info.plist"))
                   if expected_id:
@@ -123,15 +145,31 @@ jobs:
               require(actual == {ext + ".appex" for ext in required_extensions}, f"Unexpected extension set: {actual}")
               for ext in sorted(required_extensions):
                   bundle(extroot + ext + ".appex/", f"com.kdt.livecontainer.{ext}")
-              for fw in ("LiveContainerSwiftUI", "LiveContainerShared", "SideStoreSupport", "OpenSSL"):
+              for fw in ("LiveContainerSwiftUI", "LiveContainerShared", "SideStoreSupport", "OpenSSL", "CydiaSubstrate"):
                   bundle(base + "Frameworks/" + fw + ".framework/")
+              bundle(base + "Frameworks/InstallerCompatibility.framework/", "com.SideStore.SideStore")
+              for dylib in ("ZSign", "TweakLoader", "TestJITLess", "StrataFrameGen"):
+                  require(ipa.getinfo(base + "Frameworks/" + dylib + ".dylib").file_size > 0, f"Missing dylib: {dylib}")
+              for intent in ("RefreshAllIntent", "ViewAppIntent"):
+                  require(intent in main["INIntentsSupported"] and intent in main["NSUserActivityTypes"], f"Missing legacy intent: {intent}")
+              require("group.com.SideStore.SideStore" in main["ALTAppGroups"], "Missing installer app group")
+              for rel in ("Intents.intentdefinition", "ViewApp.intentdefinition"):
+                  require(ipa.getinfo(base + rel).file_size > 0, f"Missing intent definition: {rel}")
+              announced = json.loads(ipa.read(base + "Metadata.appintents/extract.actionsdata"))["actions"]
+              generated = json.loads(ipa.read(base + "Frameworks/SideStoreSupport.framework/Metadata.appintents/extract.actionsdata"))["actions"]
+              require({"RefreshAllIntent", "StrataScheduledRefreshIntent", "StrataPrepareRefreshIntent", "StrataFinishRefreshIntent"} <= set(generated) <= set(announced), "Generated shortcut actions weren't preserved")
               import hashlib
               runtime = "BundledRuntime/LiveExec32.ipa"
               require(hashlib.sha256(ipa.read(base + runtime)).hexdigest() == lock["Resources/" + runtime], "Wrong bundled runtime")
           print("Verified archive contents for source revision", sha)
           PY
+          # Verify the exact packaged dylib, not the unstripped build product.
+          unzip -p "out/$IPA_NAME" Payload/LiveContainer.app/Frameworks/ZSign.dylib > "$RUNNER_TEMP/packaged-ZSign.dylib"
+          xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/packaged-ZSign.dylib"
+          xcrun nm -arch arm64 -gU "$RUNNER_TEMP/packaged-ZSign.dylib" > "$RUNNER_TEMP/zsign-exports.txt"
+          grep -E '[[:space:]]T[[:space:]]+_StrataCopyVerifiedMachOIdentity$' "$RUNNER_TEMP/zsign-exports.txt"
           (cd out && shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
-          printf 'Source: %s\nXcode: 27.2 (27B52)\niPhoneOS SDK: 27.2\nWorkflow run: %s (attempt %s)\n' \
+          printf 'Source: %s\nXcode: 27.2 (27B52)\niPhoneOS SDK: 27.2\nCompatibility IPA SHA256: e7408a55a73e4769f48afc48716e1ac7dd85b5e4eb541b8e423b20ab239b53d4\nWorkflow run: %s (attempt %s)\n' \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > out/BUILD.txt
 
       - name: Save verified test artifact

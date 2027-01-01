@@ -36,4 +36,37 @@ for bad in ["", "com..bad", "com.example.*", "com.example_foo", "a", ".com.test"
 let legacyUDID = String(repeating: "a", count: 40)
 check(eligible(paired: legacyUDID, devices: [legacyUDID.uppercased()]))
 check(!eligible(paired: String(repeating: "0", count: 25), devices: [String(repeating: "0", count: 25)]))
+let instance = "/private/var/containers/Bundle/Application/01234567-89AB-CDEF-0123-456789ABCDEF/Game.app"
+func compatibility(_ path: String = instance, unavailable: Bool = true, exact: Int = 1, conflicts: Int = 0,
+                   certs: [Data] = [leaf], paired: String? = rawUDID, version: String = "1.0",
+                   build: String = "10", signer: String = "Apple Development: Example") -> Bool {
+    StrataLegacyRefreshPolicy.canOfferCompatibility(bundleID: app, team: team, profileAppID: team + "." + app,
+        signedAppID: team + "." + app, pairedDeviceID: paired, profileDevices: [rawUDID], hostID: host,
+        inspectionUnavailable: unavailable, exactProfileCount: exact, conflictingProfileCount: conflicts,
+        profileCertificates: certs, instance: path, version: version, build: build, signerIdentity: signer)
+}
+check(compatibility())
+check(!compatibility(unavailable: false)) // no downgrade when direct proof is invalid/available
+check(!compatibility(exact: 0))
+check(!compatibility(exact: 2))
+check(!compatibility(conflicts: 1))
+check(!compatibility(certs: []))
+check(!compatibility(certs: [leaf, other]))
+check(!compatibility(paired: nil))
+check(!compatibility(version: ""))
+check(!compatibility(build: " "))
+check(!compatibility(signer: "\t"))
+for path in ["/tmp/Game.app", "relative.app", instance + "/../Game.app",
+             instance.replacingOccurrences(of: "01234567-89AB-CDEF-0123-456789ABCDEF", with: "not-uuid"),
+             instance.replacingOccurrences(of: "Game.app", with: "Game.appex")] {
+    check(!compatibility(path))
+}
+let exactAppID = team + "." + app
+check(!StrataLegacyRefreshPolicy.conflicts(profileAppID: exactAppID, exactAppID: exactAppID))
+check(StrataLegacyRefreshPolicy.conflicts(profileAppID: exactAppID.lowercased(), exactAppID: exactAppID))
+check(StrataLegacyRefreshPolicy.conflicts(profileAppID: exactAppID + ".extension", exactAppID: exactAppID))
+check(StrataLegacyRefreshPolicy.conflicts(profileAppID: team + ".*", exactAppID: exactAppID))
+check(StrataLegacyRefreshPolicy.conflicts(profileAppID: team + ".com.example.*", exactAppID: exactAppID))
+check(!StrataLegacyRefreshPolicy.conflicts(profileAppID: team + ".com.other.*", exactAppID: exactAppID))
+check(!StrataLegacyRefreshPolicy.conflicts(profileAppID: "DIFFERENT1.*", exactAppID: exactAppID))
 print("Legacy refresh eligibility: \(checks) checks passed")

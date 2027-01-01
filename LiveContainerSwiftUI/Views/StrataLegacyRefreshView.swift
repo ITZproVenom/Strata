@@ -1,7 +1,9 @@
 import SwiftUI
+import Security
 
-/// Scan is read-only. Records are returned only for installed, validated,
-/// standalone apps; the Settings picker (not discovery) controls enrollment.
+/// Discovery only reads the device. Strict results carry independent signing
+/// proof; a separate compatibility scan carries explicitly unverified evidence.
+/// Only the Settings picker enrolls an individual app.
 @MainActor enum StrataLegacyRefreshDiscovery {
     static func scan(team: String, tunnel: StrataAppleAccount.Tunnel) async throws
         -> (apps: [StrataHomeScreenApp], skipped: [String]) {
@@ -55,6 +57,74 @@ import SwiftUI
         }
         return (found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }, skipped.sorted())
     }
+
+    /// A visibly unverified, opt-in alternative only when normal installed
+    /// signature inspection was unavailable (never an invalid signature).
+    /// The pinned certificate is the sole profile's candidate, NOT a verified signer.
+    static func compatibilityScan(team: String, tunnel: StrataAppleAccount.Tunnel, only ids: Set<String>? = nil) async throws
+        -> (apps: [StrataHomeScreenApp], skipped: [String]) {
+        guard ids?.isEmpty != true else { return ([], []) }
+        try Task.checkCancellation()
+        let inventory = try await Task.detached(priority: .userInitiated) {
+            try StrataSelfRefresh.legacyRefreshInventory(team: team, only: ids, pairingFile: tunnel.pairing,
+                                                         address: tunnel.address, port: tunnel.port)
+        }.value
+        try Task.checkCancellation()
+        guard inventory["profilesComplete"] as? Bool == true,
+              let device = inventory["device"] as? String, StrataLegacyRefreshPolicy.deviceKey(device) != nil,
+              let host = Bundle.main.bundleIdentifier,
+              let rows = inventory["apps"] as? [[String: Any]], let profileBytes = inventory["profiles"] as? [Data] else {
+            throw StrataAddonError("Compatibility needs a complete installed-profile inventory and verified paired device.")
+        }
+        let profiles = profileBytes.compactMap(StrataProfile.init(data:))
+        guard profiles.count == profileBytes.count else {
+            throw StrataAddonError("Not all related profiles could be read. No compatibility candidates were added.")
+        }
+        let groups = Dictionary(grouping: rows, by: { ($0["id"] as? String)?.lowercased() ?? "" })
+        var found: [StrataHomeScreenApp] = [], skipped: [String] = []
+        for row in rows {
+            guard let id = row["id"] as? String, ids?.contains(id) != false else { continue }
+            let name = row["name"] as? String ?? id
+            guard row["continuityAllowed"] as? Bool == true, row["certificate"] == nil else { continue }
+            let appID = team + "." + id
+            let exact = profiles.filter { $0.applicationIdentifier == appID }
+            let conflicts = profiles.filter { StrataLegacyRefreshPolicy.conflicts(profileAppID: $0.applicationIdentifier, exactAppID: appID) }
+            let distinct = Set(exact.map(\.data))
+            guard groups[id.lowercased()]?.count == 1,
+                  let profile = exact.first, UUID(uuidString: profile.uuid) != nil,
+                  let signed = row["osEntitlements"] as? [String: Any],
+                  let signedID = signed["application-identifier"] as? String,
+                  signed["com.apple.developer.team-identifier"] as? String == team,
+                  profile.entitlements["com.apple.developer.team-identifier"] as? String == team,
+                  let path = row["bundleInstance"] as? String, let version = row["version"] as? String,
+                  let build = row["buildVersion"] as? String, let signer = row["signerIdentity"] as? String,
+                  StrataLegacyRefreshPolicy.canOfferCompatibility(bundleID: id, team: team,
+                    profileAppID: profile.applicationIdentifier, signedAppID: signedID,
+                    pairedDeviceID: device, profileDevices: profile.devices, hostID: host,
+                    inspectionUnavailable: true, exactProfileCount: distinct.count,
+                    conflictingProfileCount: conflicts.count, profileCertificates: profile.certificates,
+                    instance: path, version: version, build: build, signerIdentity: signer),
+                  let candidateDER = profile.certificates.first,
+                  let cert = SecCertificateCreateWithData(nil, candidateDER as CFData),
+                  let bytes = try? PropertyListSerialization.data(fromPropertyList: signed, format: .binary, options: 0),
+                  signed.allSatisfy({ StrataProfile.allows(profile.entitlements[$0.key], $0.value) })
+            else { skipped.append(name); continue }
+            var commonName: CFString?
+            // Corroboration only: different signing certificates can share a name.
+            guard SecCertificateCopyCommonName(cert, &commonName) == errSecSuccess,
+                  let commonName, commonName as String == signer else { skipped.append(name); continue }
+            var candidate = StrataHomeScreenApp(id: id, name: name, version: version,
+                profile: profile.data, certificate: candidateDER, problem: nil, signedEntitlements: bytes)
+            candidate.profileOnlyCompatibility = true
+            candidate.installInstance = path
+            candidate.installBuild = build
+            candidate.installEntitlements = bytes
+            candidate.installSignerIdentity = signer
+            found.append(candidate)
+        }
+        return (found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }, skipped.sorted())
+    }
+
 }
 
 private struct StrataLegacyCandidate: Identifiable {
@@ -71,6 +141,10 @@ struct StrataLegacyRefreshView: View {
     @State private var scanned = false
     @State private var message = ""
     @State private var confirming = false
+    @State private var compatibilityCandidates: [StrataLegacyCandidate] = []
+    @State private var compatibilityScanning = false
+    @State private var pendingCompatibility: StrataLegacyCandidate?
+    @State private var confirmingCompatibility = false
 
     var body: some View {
         Form {
@@ -80,7 +154,7 @@ struct StrataLegacyRefreshView: View {
                 Button { Task { await scan() } } label: {
                     if scanning { HStack { ProgressView(); Text("Checking this iPhone…") } }
                     else { Label("Scan for previous apps", systemImage: "arrow.clockwise") }
-                }.disabled(scanning || account.refreshing)
+                }.disabled(scanning || compatibilityScanning || account.refreshing)
             }
             if scanned && !candidates.isEmpty {
                 Section {
@@ -106,6 +180,30 @@ struct StrataLegacyRefreshView: View {
                     Text("After adding apps, run Refresh Strata now in Apple Account & Signing. Only selected apps are added.")
                 }
             }
+            Section {
+                Text("Use only when strict verification cannot read an installed app. iOS metadata and one matching profile are checked, but Strata cannot prove the actual signing certificate or installed extensions. An apparently compatible app may still expire or fail to launch; keep your original IPA and a backup of its data first.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button {
+                    Task { await scanCompatibility() }
+                } label: {
+                    if compatibilityScanning { HStack { ProgressView(); Text("Checking profile-only candidates…") } }
+                    else { Label("Scan unverified compatibility candidates", systemImage: "exclamationmark.shield") }
+                }.disabled(scanning || compatibilityScanning || account.refreshing)
+                ForEach(compatibilityCandidates) { candidate in
+                    Button {
+                        pendingCompatibility = candidate
+                        confirmingCompatibility = true
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(candidate.app.name)
+                            Text(candidate.id).font(.caption).foregroundStyle(.secondary)
+                            Text("Review profile-only compatibility").font(.caption).foregroundStyle(.orange)
+                        }
+                    }.disabled(account.refreshing)
+                }
+            } header: {
+                Text("Optional profile-only compatibility (unverified)")
+            }
             if !message.isEmpty { Section { Text(message).font(.footnote).textSelection(.enabled) } }
         }
         .navigationTitle("Import previous apps")
@@ -116,10 +214,16 @@ struct StrataLegacyRefreshView: View {
         } message: {
             Text("This saves their profiles in Strata's refresh list. It does not reinstall or delete the apps.")
         }
+        .alert("Use unverified profile-only refresh?", isPresented: $confirmingCompatibility, presenting: pendingCompatibility) { candidate in
+            Button("I have backups — Add this app") { Task { await enrollCompatibility(candidate) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { candidate in
+            Text("For \(candidate.app.name), the actual signer and extensions aren't independently verified. A matching profile may not keep it working. Strata won't automatically re-sign, reinstall or delete it. Keep its IPA and data backup before opting in. This applies to this app only and refresh will stop if its known installation changes.")
+        }
     }
 
     @MainActor private func scan() async {
-        guard !scanning else { return }
+        guard !scanning, !compatibilityScanning else { return }
         scanning = true; scanned = false; selected = []; candidates = []; message = ""
         defer { scanning = false }
         do {
@@ -138,8 +242,69 @@ struct StrataLegacyRefreshView: View {
             if !found.isEmpty && !inventory.skipped.isEmpty {
                 message = "\(inventory.skipped.count) other app(s) could not be verified and were not selected."
             } else if found.isEmpty {
-                message = "No new apps could be verified. Strata skips apps with extensions and apps whose installed signature or files iOS won't let it read. Existing apps and data are left alone."
+                message = "No new apps could be verified. Strata skips apps with extensions and apps whose installed signature or files iOS won't let it read. You can separately review unverified profile-only compatibility. Existing apps and data are left alone."
             }
+        } catch { message = error.localizedDescription }
+    }
+
+    private func canOptIn(_ candidate: StrataHomeScreenApp) -> Bool {
+        guard candidate.profileOnlyCompatibility == true else { return false }
+        guard let existing = store.apps.first(where: { $0.id == candidate.id }) else { return true }
+        // An older tracked app can opt in explicitly; never replace an already
+        // pinned instance, change its recorded certificate or adopt a newer
+        // profile of uncertain provenance behind the user's back.
+        return existing.profileOnlyCompatibility != true &&
+            existing.certificate == candidate.certificate && existing.profile == candidate.profile
+    }
+
+    @MainActor private func scanCompatibility() async {
+        guard !scanning, !compatibilityScanning else { return }
+        compatibilityScanning = true; compatibilityCandidates = []; message = ""
+        defer { compatibilityScanning = false }
+        do {
+            guard account.signedIn, let team = StrataInstallSigning.current.teamID else {
+                throw StrataAddonError("Sign in with the Apple ID used to install Strata first.")
+            }
+            let tunnel = try StrataAppleAccount.Tunnel.configured()
+            guard await StrataAutoRefresh.tunnelReachable() else { throw StrataAddonError("Connect \(StrataVPN.name) first.") }
+            let result = try await StrataLegacyRefreshDiscovery.compatibilityScan(team: team, tunnel: tunnel)
+            compatibilityCandidates = result.apps.filter { canOptIn($0) }.map { StrataLegacyCandidate(app: $0) }
+            message = compatibilityCandidates.isEmpty
+                ? "No eligible unverified compatibility candidates. No installed app or tracking record changed."
+                : "Review each app separately. Nothing has been enrolled."
+        } catch { message = error.localizedDescription }
+    }
+
+    @MainActor private func enrollCompatibility(_ candidate: StrataLegacyCandidate) async {
+        guard !account.refreshing, !scanning, !compatibilityScanning, canOptIn(candidate.app),
+              compatibilityCandidates.contains(where: { $0.id == candidate.id }) else {
+            message = "The candidate or its tracked signing record changed. Scan again before opting in."
+            return
+        }
+        compatibilityScanning = true
+        defer { compatibilityScanning = false }
+        do {
+            guard account.signedIn, let team = StrataInstallSigning.current.teamID else {
+                throw StrataAddonError("Sign in with the Apple ID used to install Strata first.")
+            }
+            let tunnel = try StrataAppleAccount.Tunnel.configured()
+            let fresh = try await StrataLegacyRefreshDiscovery.compatibilityScan(team: team, tunnel: tunnel, only: [candidate.id])
+            // Consent applies to the precise installation and profile seen in the
+            // confirmation. Do not accept stale results or a different profile.
+            guard fresh.apps.count == 1, let app = fresh.apps.first, canOptIn(app), !account.refreshing,
+                  app.id == candidate.id, app.version == candidate.app.version,
+                  app.certificate == candidate.app.certificate, app.profile == candidate.app.profile,
+                  app.installInstance == candidate.app.installInstance, app.installBuild == candidate.app.installBuild,
+                  app.installSignerIdentity == candidate.app.installSignerIdentity,
+                  let old = candidate.app.installEntitlements, let current = app.installEntitlements,
+                  let original = try PropertyListSerialization.propertyList(from: old, format: nil) as? [String: Any],
+                  let observed = try PropertyListSerialization.propertyList(from: current, format: nil) as? [String: Any],
+                  NSDictionary(dictionary: observed).isEqual(to: original)
+            else { throw StrataAddonError("The selected installation is different or no longer eligible. Scan again before opting in.") }
+            store.update(app)
+            compatibilityCandidates.removeAll { $0.id == candidate.id }
+            pendingCompatibility = nil
+            message = "Added \(app.name) to explicit unverified profile-only compatibility. No profile was installed yet."
         } catch { message = error.localizedDescription }
     }
 

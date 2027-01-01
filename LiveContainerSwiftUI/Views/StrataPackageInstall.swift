@@ -51,6 +51,23 @@ struct StrataHomeScreenApp: Codable, Identifiable {
     var preparedFromUUID: String?
     var preparedFromExpiry: Date?
     var signedEntitlements: Data?
+    // Opt-in only, for devices that provide OS metadata but cannot expose another
+    // app's code signature. These pin the installation selected by the user;
+    // they are continuity evidence, not independent signer or extension proof.
+    var profileOnlyCompatibility: Bool?
+    var installInstance: String?
+    var installBuild: String?
+    var installEntitlements: Data?
+    var installSignerIdentity: String?
+    /// Persistence-only selection identity. A new compatibility enrollment must
+    /// invalidate an earlier prepared request even if the ID and certificate match.
+    func matchesSelection(_ other: StrataHomeScreenApp) -> Bool {
+        id == other.id && certificate == other.certificate &&
+        profileOnlyCompatibility == other.profileOnlyCompatibility &&
+        (profileOnlyCompatibility != true || version == other.version) &&
+        installInstance == other.installInstance && installBuild == other.installBuild &&
+        installEntitlements == other.installEntitlements && installSignerIdentity == other.installSignerIdentity
+    }
     var expires: Date? { StrataProfile(data: profile)?.expiration }
 }
 @MainActor final class StrataHomeScreenApps: ObservableObject {
@@ -67,12 +84,12 @@ struct StrataHomeScreenApp: Codable, Identifiable {
     }
     /// Async refresh operations must never add back an app that was removed in the meantime.
     @discardableResult func updateIfTracked(_ app: StrataHomeScreenApp) -> Bool {
-        guard apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else { return false }
+        guard apps.contains(where: { $0.matchesSelection(app) }) else { return false }
         update(app)
         return true
     }
     func note(_ problem: String, for app: StrataHomeScreenApp) {
-        if var record = apps.first(where: { $0.id == app.id && $0.certificate == app.certificate }) {
+        if var record = apps.first(where: { $0.matchesSelection(app) }) {
             record.problem = problem; updateIfTracked(record)
         }
     }
@@ -317,9 +334,98 @@ extension StrataAppleAccount {
         return (profile, signed)
     }
 
+    private struct CompatibilityContinuityError: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { message }
+    }
+
+    /// Compatibility mode is a separate, explicitly enrolled path. It cannot be
+    /// selected by failed strict discovery, by a cached candidate, or by a guessed
+    /// certificate. The OS's display signer is only an additional continuity
+    /// check; the certificate is pinned from the chosen, exact one-cert profile.
+    private func continuityEvidence(for tracked: StrataHomeScreenApp, team: String, device: String,
+                                    tunnel: Tunnel, recovery: Data? = nil) async throws -> Evidence {
+        try Task.checkCancellation()
+        guard tracked.profileOnlyCompatibility == true,
+              let instance = tracked.installInstance, !instance.isEmpty,
+              let build = tracked.installBuild, !build.isEmpty,
+              let displaySigner = tracked.installSignerIdentity, !displaySigner.isEmpty,
+              let pinned = tracked.installEntitlements,
+              let baselineEnts = try? PropertyListSerialization.propertyList(from: pinned, format: nil) as? [String: Any],
+              !tracked.certificate.isEmpty,
+              let baseline = StrataProfile(data: tracked.profile),
+              baseline.applicationIdentifier == team + "." + tracked.id,
+              baseline.certificates == [tracked.certificate],
+              ProfileRule.listsDevices([device], in: baseline.devices),
+              baseline.entitlements["com.apple.developer.team-identifier"] as? String == team
+        else { throw CompatibilityContinuityError("the profile-only enrollment no longer has a valid continuity baseline. It was not refreshed.") }
+
+        let inventory = try await Task.detached(priority: .userInitiated) {
+            try StrataSelfRefresh.legacyRefreshInventory(team: team, only: [tracked.id],
+                pairingFile: tunnel.pairing, address: tunnel.address, port: tunnel.port)
+        }.value
+        try Task.checkCancellation()
+        guard inventory["profilesComplete"] as? Bool == true,
+              let paired = inventory["device"] as? String,
+              ProfileRule.listsDevices([device], in: [paired]),
+              let rows = inventory["apps"] as? [[String: Any]],
+              let profiles = inventory["profiles"] as? [Data]
+        else { throw CompatibilityContinuityError("the profile-only inventory couldn't be read safely.") }
+
+        let matches = rows.filter { ($0["id"] as? String)?.lowercased() == tracked.id.lowercased() }
+        guard matches.count == 1, let row = matches.first, row["id"] as? String == tracked.id,
+              row["bundleInstance"] as? String == instance,
+              row["version"] as? String == tracked.version,
+              row["buildVersion"] as? String == build,
+              row["signerIdentity"] as? String == displaySigner,
+              let signed = row["osEntitlements"] as? [String: Any],
+              NSDictionary(dictionary: signed).isEqual(to: baselineEnts),
+              signed["application-identifier"] as? String == baseline.applicationIdentifier,
+              signed["com.apple.developer.team-identifier"] as? String == team,
+              signed.allSatisfy({ StrataProfile.allows(baseline.entitlements[$0.key], $0.value) })
+        else { throw CompatibilityContinuityError("the selected installation or its OS signing metadata changed. Import again only after verifying the app.") }
+        // When the strict signer is now available, require it to agree. If the
+        // static check reports a real failure rather than unavailable access,
+        // even this explicitly limited path stops.
+        if let actual = row["certificate"] as? Data {
+            guard actual == tracked.certificate else { throw CompatibilityContinuityError("the installed signing certificate changed.") }
+        } else if row["continuityAllowed"] as? Bool != true {
+            throw CompatibilityContinuityError("the installed app no longer qualifies for profile-only compatibility.")
+        }
+
+        let decoded = profiles.compactMap { StrataProfile(data: $0) }
+        guard !decoded.isEmpty, decoded.count == profiles.count else {
+            throw CompatibilityContinuityError("one or more relevant installed profiles could not be read.")
+        }
+        // The scoped bridge also returns related and covering wildcard profiles.
+        // We don't know that nested code is absent; a different related profile
+        // is ambiguous evidence. Keep all eligible certificates and permissions
+        // identical to the expressly selected baseline, not merely the app ID.
+        guard decoded.allSatisfy({ $0.applicationIdentifier == baseline.applicationIdentifier &&
+            $0.certificates == [tracked.certificate] && UUID(uuidString: $0.uuid) != nil &&
+            ProfileRule.listsDevices([device], in: $0.devices) &&
+            NSDictionary(dictionary: $0.entitlements).isEqual(to: baseline.entitlements) })
+        else { throw CompatibilityContinuityError("a related, wildcard or incompatible signing profile appeared. No profile was installed.") }
+        let groups = Dictionary(grouping: decoded, by: { $0.uuid.uppercased() })
+        guard groups.values.allSatisfy({ list in list.allSatisfy { $0.data == list[0].data } }),
+              let maxExpiry = decoded.map({ $0.expiration }).max() else {
+            throw CompatibilityContinuityError("installed profile identity is ambiguous.")
+        }
+        let latest = decoded.filter { $0.expiration == maxExpiry }
+        guard let profile = latest.first, latest.allSatisfy({ $0.data == profile.data }),
+              profile.data == baseline.data || profile.data == recovery else {
+            throw CompatibilityContinuityError("the selected profile is no longer the exact known profile on this iPhone.")
+        }
+        return (profile, signed)
+    }
+
     private func decision(_ candidate: StrataProfile, tracked: StrataHomeScreenApp, team: String,
                           device: String, live: Evidence, baseline: ProfileRule.Version) -> ProfileRule.Decision {
-        ProfileRule.evaluate(teamID: team, bundleID: tracked.id,
+        let compatibility = tracked.profileOnlyCompatibility == true
+        if compatibility && (candidate.certificates != [tracked.certificate] ||
+            !NSDictionary(dictionary: candidate.entitlements).isEqual(to: live.profile.entitlements)) { return .reject }
+        return ProfileRule.evaluate(teamID: team, bundleID: tracked.id,
             signedAppID: live.signed["application-identifier"] as? String ?? "", candidateAppID: candidate.applicationIdentifier,
             deviceMatches: ProfileRule.listsDevices([device], in: candidate.devices),
             certificateMatches: ProfileRule.listsCertificate(tracked.certificate, in: candidate.certificates),
@@ -341,11 +447,12 @@ extension StrataAppleAccount {
             return ([], ["Selected Home Screen apps weren't refreshed: the signing team does not match this installation."])
         }
         report("Checking selected Home Screen apps…")
-        let inventory: [StrataHomeScreenApp], device: String
+        let inventory: [StrataHomeScreenApp], device: String, tunnel: Tunnel
         do {
-            let tunnel = try Tunnel.configured()
+            tunnel = try Tunnel.configured()
             device = try await pairedDevice(tunnel)
-            inventory = try await StrataLegacyRefreshDiscovery.scan(team: team, tunnel: tunnel, only: Set(selected.map(\.id))).apps
+            let strictIDs = Set(selected.filter { $0.profileOnlyCompatibility != true }.map(\.id))
+            inventory = strictIDs.isEmpty ? [] : try await StrataLegacyRefreshDiscovery.scan(team: team, tunnel: tunnel, only: strictIDs).apps
         } catch { return ([], ["Selected Home Screen apps couldn't be verified: \(error.localizedDescription)"]) }
         // Discovery is evidence, not enrollment. Do not look up unrelated apps at Apple, add
         // them to the refresh list, or report unrelated inventory entries as refresh failures.
@@ -353,16 +460,23 @@ extension StrataAppleAccount {
         for var app in selected {
             if Task.isCancelled { problems.append("Refresh cancelled; the remaining apps weren't prepared."); break }
             do {
-                guard store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else {
+                guard store.apps.contains(where: { $0.matchesSelection(app) }) else {
                     throw StrataAddonError("it is no longer selected for this signing certificate.")
                 }
-                let live = try evidence(for: app, in: inventory, team: team, device: device)
+                let compatibility = app.profileOnlyCompatibility == true
+                let live = compatibility
+                    ? try await continuityEvidence(for: app, team: team, device: device, tunnel: tunnel)
+                    : try evidence(for: app, in: inventory, team: team, device: device)
+                guard !compatibility || plan.registered.contains(where: { $0["identifier"] as? String == app.id && $0["appIdId"] is String }) else {
+                    throw StrataAddonError("the selected App ID no longer exists at Apple; profile-only mode will not recreate it.")
+                }
                 let baseline = ProfileRule.Version(uuid: live.profile.uuid, expiry: live.profile.expiration)
-                let extraMemory = live.signed["com.apple.developer.kernel.increased-memory-limit"] as? Bool == true
+                // The limited mode must not alter capabilities or bring back missing App IDs.
+                let extraMemory = !compatibility && live.signed["com.apple.developer.kernel.increased-memory-limit"] as? Bool == true
                 var profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, listed: plan.registered, session: plan.session, team: plan.team)
                 try Task.checkCancellation()
                 if !ProfileRule.advances(profile.expiration, over: baseline.expiry) {
-                    guard store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else {
+                    guard store.apps.contains(where: { $0.matchesSelection(app) }) else {
                         throw StrataAddonError("it is no longer selected.")
                     }
                     profile = try await appProfile(identifier: app.id, name: app.name, extraMemory: extraMemory, forceNew: true, listed: plan.registered, session: plan.session, team: plan.team)
@@ -404,17 +518,30 @@ extension StrataAppleAccount {
             var retryable = false
             do {
                 guard !duplicates.contains(app.id), !app.certificate.isEmpty,
-                      store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }),
+                      let tracked = store.apps.first(where: { $0.matchesSelection(app) }),
                       let candidate = StrataProfile(data: app.profile),
                       let uuid = app.preparedFromUUID, let expiry = app.preparedFromExpiry else {
                     throw StrataAddonError("it is no longer selected or the saved request is ambiguous or outdated.")
                 }
                 retryable = true
-                let found = try await StrataLegacyRefreshDiscovery.scan(team: team, tunnel: tunnel, only: [app.id]).apps
+                let live: Evidence
+                if app.profileOnlyCompatibility == true {
+                    guard let saved = StrataProfile(data: tracked.profile),
+                          saved.uuid.uppercased() == uuid.uppercased(), saved.expiration == expiry else {
+                        retryable = false
+                        throw StrataAddonError("the profile-only baseline changed after preparation.")
+                    }
+                    live = try await continuityEvidence(for: tracked, team: team, device: device, tunnel: tunnel,
+                                                       recovery: candidate.data)
+                } else {
+                    let found = try await StrataLegacyRefreshDiscovery.scan(team: team, tunnel: tunnel, only: [app.id]).apps
+                    try Task.checkCancellation()
+                    retryable = false
+                    live = try evidence(for: app, in: found, team: team, device: device)
+                }
                 try Task.checkCancellation()
                 retryable = false
-                let live = try evidence(for: app, in: found, team: team, device: device)
-                guard store.apps.contains(where: { $0.id == app.id && $0.certificate == app.certificate }) else {
+                guard store.apps.contains(where: { $0.matchesSelection(app) }) else {
                     throw StrataAddonError("it is no longer selected.")
                 }
                 switch decision(candidate, tracked: app, team: team, device: device, live: live, baseline: .init(uuid: uuid, expiry: expiry)) {
@@ -441,7 +568,7 @@ extension StrataAppleAccount {
             } catch {
                 store.note(error.localizedDescription, for: app)
                 problems.append("\(app.name): \(error.localizedDescription)")
-                if retryable { retry.append(app) }
+                if retryable && !(error is CompatibilityContinuityError) { retry.append(app) }
             }
         }
         return (installed, problems, retry)
@@ -562,7 +689,10 @@ struct StrataHomeScreenAppsView: View {
                     ForEach(store.apps) { app in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(app.name)
-                            if let expires = app.expires { Text(expires > Date() ? "Works until \(expires.formatted(date: .abbreviated, time: .shortened))" : "Expired").font(.caption).foregroundStyle(expires > Date() ? Color.secondary : Color.orange) }
+                            if app.profileOnlyCompatibility == true {
+                                Text("Profile-only mode · direct signer and extensions unverified").font(.caption).foregroundStyle(.orange)
+                            }
+                            if let expires = app.expires { Text(expires > Date() ? (app.profileOnlyCompatibility == true ? "Profile expires " : "Works until ") + expires.formatted(date: .abbreviated, time: .shortened) : "Expired").font(.caption).foregroundStyle(expires > Date() ? Color.secondary : Color.orange) }
                             if let problem = app.problem { Text("Not refreshed: " + problem).font(.caption).foregroundStyle(.orange) }
                         }
                         .swipeActions { Button("Remove") { store.forget(app.id) }.tint(.orange) }

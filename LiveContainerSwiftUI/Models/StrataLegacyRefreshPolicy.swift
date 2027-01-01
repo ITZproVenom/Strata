@@ -24,17 +24,60 @@ enum StrataLegacyRefreshPolicy {
         return raw.lowercased()
     }
 
+    private static func matchesIdentity(bundleID: String, team: String, profileAppID: String,
+                                        signedAppID: String, pairedDeviceID: String?, profileDevices: Set<String>,
+                                        hostID: String) -> Bool {
+        let canonical = bundleID.lowercased(), host = hostID.lowercased()
+        return validBundleID(bundleID) && validBundleID(hostID) &&
+            canonical != host && !canonical.hasPrefix(host + ".") && !canonical.hasPrefix("com.apple.") &&
+            team.utf8.count == 10 && team.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) }) &&
+            profileAppID == team + "." + bundleID && signedAppID == profileAppID &&
+            pairedDeviceID.flatMap(deviceKey).map { device in profileDevices.contains { deviceKey($0) == device } } == true
+    }
+
     static func canEnroll(bundleID: String, team: String, profileAppID: String, signedAppID: String,
                           verifiedLeaf: Data?, allowedCertificates: [Data], pairedDeviceID: String?,
                           profileDevices: Set<String>, hostID: String) -> Bool {
-        let canonical = bundleID.lowercased(), host = hostID.lowercased()
-        guard validBundleID(bundleID), validBundleID(hostID), canonical != host,
-              !canonical.hasPrefix(host + "."), !canonical.hasPrefix("com.apple."),
-              team.utf8.count == 10, team.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) }),
-              profileAppID == team + "." + bundleID, signedAppID == profileAppID,
-              let leaf = verifiedLeaf, !leaf.isEmpty, allowedCertificates.contains(leaf),
-              let device = pairedDeviceID.flatMap(deviceKey), profileDevices.contains(where: { deviceKey($0) == device })
+        guard let leaf = verifiedLeaf, !leaf.isEmpty, allowedCertificates.contains(leaf) else { return false }
+        return matchesIdentity(bundleID: bundleID, team: team, profileAppID: profileAppID,
+            signedAppID: signedAppID, pairedDeviceID: pairedDeviceID, profileDevices: profileDevices, hostID: hostID)
+    }
+
+    /// The explicit compatibility route has weaker evidence. This rule does not
+    /// identify a signing leaf; only OS/profile consistency is established.
+    static func canOfferCompatibility(bundleID: String, team: String, profileAppID: String, signedAppID: String,
+                          pairedDeviceID: String?, profileDevices: Set<String>, hostID: String,
+                          inspectionUnavailable: Bool, exactProfileCount: Int, conflictingProfileCount: Int,
+                          profileCertificates: [Data], instance: String, version: String, build: String,
+                          signerIdentity: String) -> Bool {
+        guard inspectionUnavailable, exactProfileCount == 1, conflictingProfileCount == 0,
+              profileCertificates.count == 1, let sole = profileCertificates.first, !sole.isEmpty,
+              !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !build.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !signerIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              validInstallInstance(instance)
         else { return false }
-        return true
+        return matchesIdentity(bundleID: bundleID, team: team, profileAppID: profileAppID,
+            signedAppID: signedAppID, pairedDeviceID: pairedDeviceID, profileDevices: profileDevices, hostID: hostID)
+    }
+
+    /// OS-provided canonical installed bundle paths contain a randomized
+    /// application container; path changes invalidate the continuity baseline.
+    static func validInstallInstance(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), !path.split(separator: "/", omittingEmptySubsequences: false).dropFirst().contains(where: { $0 == "." || $0 == ".." || $0.isEmpty }) else { return false }
+        let url = URL(fileURLWithPath: path)
+        let container = url.deletingLastPathComponent()
+        return url.pathExtension.lowercased() == "app" && UUID(uuidString: container.lastPathComponent) != nil &&
+            ["/private/var/containers/Bundle/Application", "/var/containers/Bundle/Application"].contains(container.deletingLastPathComponent().path)
+    }
+
+    /// The caller supplies exact App ID, including Team ID. Any same-ID case
+    /// alias, extension descendant or possibly covering wildcard is ambiguous.
+    static func conflicts(profileAppID: String, exactAppID: String) -> Bool {
+        guard profileAppID != exactAppID else { return false }
+        let candidate = profileAppID.lowercased(), expected = exactAppID.lowercased()
+        if candidate == expected || candidate.hasPrefix(expected + ".") { return true }
+        if let star = candidate.firstIndex(of: "*") { return expected.hasPrefix(String(candidate[..<star])) }
+        return false
     }
 }

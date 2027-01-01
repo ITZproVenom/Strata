@@ -35,7 +35,9 @@ applicationIdentifier:(NSString *)applicationIdentifier work:(NSURL *)work error
                 address:(NSString *)address port:(uint16_t)port progress:(void (^)(double fraction, NSString *step))progress error:(NSError **)error;
 /// Read the installed user-app metadata and provisioning profiles for this team only.
 /// Passing bundle IDs restricts the per-app inspection to that set. An unknown signer, device or
-/// unreadable bundle never produces a verified record. No profile, certificate or pairing record is written.
+/// unreadable bundle never produces a verified record. Raw OS-only compatibility evidence is separate
+/// and marked unavailable for strict inspection; it is not a verified signing leaf. Relevant conflicting
+/// profiles are included for ambiguity checks. No profile, certificate or pairing record is written.
 + (nullable NSDictionary<NSString *, id> *)legacyRefreshInventoryForTeam:(NSString *)team only:(nullable NSSet<NSString *> *)identifiers
             pairingFile:(NSString *)pairingPath address:(NSString *)address port:(uint16_t)port error:(NSError **)error
     NS_SWIFT_NAME(legacyRefreshInventory(team:only:pairingFile:address:port:));
