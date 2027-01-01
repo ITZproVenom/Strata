@@ -166,22 +166,55 @@ enum StrataRenewedExpiry {
 // MARK: - Developer services
 
 extension StrataAppleAccount {
-    /// One request to Apple's developer services; throws Apple's own message when it refuses.
+    /// One request to Apple's developer services; reports only fixed context and protocol codes.
     func portal(_ endpoint: String, _ parameters: [String: String] = [:], session: AppleAPISession, team: Team?) async throws -> [String: Any] {
         try Task.checkCancellation()
         let reply: [String: Any]
+        let url = AppleAPI.shared.qhURL.appendingPathComponent(endpoint + ".action")
+        let operation = AppleResponseOperation.classify(url)
         do {
-            reply = try await AppleAPI.shared.sendRequestWithURL(requestURL: AppleAPI.shared.qhURL.appendingPathComponent(endpoint + ".action"),
-                                                                additionalParameters: parameters, session: session, team: team)
-        } catch let error as URLError { throw error } catch {
-            throw StrataAddonError("Apple's reply couldn't be read. If this keeps happening, sign in again.")
+            reply = try await AppleAPI.shared.sendRequestWithURL(requestURL: url,
+                                                                 additionalParameters: parameters, session: session, team: team)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let failure as AppleResponseFailure {
+            try Task.checkCancellation()
+            StrataRefreshLog.add(failure.diagnosticLabel)
+            // An HTTP/format failure is not authority to discard a saved sign-in. Only a successfully
+            // parsed developer-protocol response with explicit resultCode 1100 can expire it below.
+            throw StrataAddonError(failure.localizedDescription)
+        } catch let error as URLError {
+            if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
+            let label = "Apple: \(operation.rawValue): network error (\(error.errorCode))"
+            StrataRefreshLog.add(label)
+            throw StrataAddonError(label + ". No successful response was confirmed.")
+        } catch {
+            try Task.checkCancellation()
+            StrataRefreshLog.add("Apple: \(operation.rawValue): unexpected transport failure")
+            throw StrataAddonError("Apple's reply couldn't be read during \(operation.rawValue). Nothing was confirmed by this request.")
         }
         try Task.checkCancellation()
-        guard let code = (reply["resultCode"] as? NSNumber)?.intValue ?? (reply["resultCode"] as? String).flatMap(Int.init) else { throw StrataAddonError("Apple did not confirm the developer request.") }
-        guard code == 0 else {
-            if code == 1100 { throw StrataAddonError(signedOutByApple()) }
-            throw StrataAddonError("\((reply["userString"] as? String) ?? (reply["resultString"] as? String) ?? "Apple refused the request.") (\(code))")
+        guard let code = AppleResponseDecoder.resultCode(in: reply) else {
+            let failure = AppleResponseFailure(operation: operation, reason: reply["resultCode"] == nil ? .missingFields : .invalidFields)
+            StrataRefreshLog.add(failure.diagnosticLabel)
+            throw StrataAddonError(failure.localizedDescription)
         }
+        guard code == 0 else {
+            let failure = AppleResponseFailure(operation: operation, reason: .denied, resultCode: code)
+            StrataRefreshLog.add(failure.diagnosticLabel)
+            if code == 1100 {
+                _ = signedOutByApple()  // preserve the existing own-route vs backup-session policy
+                throw StrataAddonError("Apple declined the saved sign-in during \(operation.rawValue) (1100). Check Apple Account & Signing before trying again.")
+            }
+            throw StrataAddonError(failure.localizedDescription)
+        }
+        do {
+            try AppleResponseDecoder.validateNoDenial(in: reply, operation: operation)
+        } catch let failure as AppleResponseFailure {
+            StrataRefreshLog.add(failure.diagnosticLabel)
+            throw StrataAddonError(failure.localizedDescription)
+        }
+        try Task.checkCancellation()
         return reply
     }
 
@@ -546,6 +579,12 @@ struct StrataReplacementPending: LocalizedError {
 @MainActor final class StrataNativeRefreshBridge: NSObject {
     private static var operation: Task<Void, Never>?
     static var isRunning: Bool { operation != nil }
+    /// The Shortcut phase marker belongs to this caller; do not treat that as
+    /// an external operation. Do reject another foreground/preflight or account job.
+    private static var canAcceptOperation: Bool {
+        let account = StrataAppleAccount.shared
+        return operation == nil && !account.refreshing && !account.busy && !StrataAutoRefresh.shared.isRequestActive
+    }
     @TaskLocal static var preparedOnly = false
     private static func ownOperation() { LCUtils.appGroupUserDefault.set(Int(getpid()), forKey: "StrataRefreshBridgeOwnerPID") }
     private static func releaseOperation() {
@@ -560,7 +599,7 @@ struct StrataReplacementPending: LocalizedError {
     /// `completion(message, failed)`
     @objc(refreshWithCompletion:)
     static func refresh(completion: @escaping (String, Bool) -> Void) {
-        guard operation == nil, !StrataAppleAccount.shared.refreshing else { completion("A Strata refresh is already running.", true); return }
+        guard canAcceptOperation else { completion("A Strata refresh is already running.", true); return }
         let finishOnly = LCUtils.appGroupUserDefault.string(forKey: "StrataShortcutRefreshPhase") == "finishRunning"
         ownOperation()
         operation = Task { @MainActor in
@@ -589,7 +628,7 @@ struct StrataReplacementPending: LocalizedError {
     @objc(prepareWithCompletion:)
     static func prepare(completion: @escaping (String, String) -> Void) {
         if prepared == nil && preparing == nil {
-            guard operation == nil, !StrataAppleAccount.shared.refreshing else { completion("FAILED", "A Strata refresh is already running."); return }
+            guard canAcceptOperation else { completion("FAILED", "A Strata refresh is already running."); return }
             let id = UUID(); preparing = id
             var background: UIBackgroundTaskIdentifier = .invalid
             let endBackground: @MainActor () -> Void = {

@@ -623,21 +623,27 @@ extension StrataAppleAccount {
 /// What both screens need before anything can be installed.
 private struct StrataInstallRequirements: View {
     @ObservedObject private var account = StrataAppleAccount.shared
+    @ObservedObject private var refresh = StrataAutoRefresh.shared
     var body: some View {
-        if !StrataAutoRefresh.shared.nativeReady {
-            Section { NavigationLink { StrataAppleAccountView() } label: { Label("Sign in and pair this iPhone first", systemImage: "person.crop.circle.badge.exclamationmark").foregroundStyle(.orange) } }
+        if !refresh.nativeReady {
+            Section { NavigationLink { StrataAppleAccountView() } label: { Label("Sign in and pair this iPhone first", systemImage: "person.crop.circle.badge.exclamationmark").foregroundStyle(.orange).strataActionTarget() } }
         }
+        if refresh.isRequestActive { Section { Text(refresh.status).font(.footnote).foregroundStyle(.secondary) } }
         if account.refreshing { Section { ProgressView(value: account.refreshProgress); Text(account.status).font(.footnote).foregroundStyle(.secondary) } }
     }
 }
 
 struct StrataUpdateView: View {
     @ObservedObject private var account = StrataAppleAccount.shared
+    @ObservedObject private var refresh = StrataAutoRefresh.shared
     @AppStorage("StrataUpdateResult", store: LCUtils.appGroupUserDefault) private var result = ""
     @State private var found: [StrataPackage] = []
     @State private var chosen: StrataPackage?
     @State private var choosing = false
     @State private var message = ""
+    private var actionsLocked: Bool {
+        !account.canBeginAccountAction || refresh.isRequestActive
+    }
     var body: some View {
         Form {
             Section { HStack { Text("Installed"); Spacer(); Text(StrataVersion.display).foregroundStyle(.secondary) } }
@@ -648,16 +654,17 @@ struct StrataUpdateView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Strata \(package.strataVersion)").foregroundStyle(.primary)
                             Text(package.file.lastPathComponent).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
+                        }.strataActionTarget()
+                    }.buttonStyle(.borderless).accessibilityIdentifier("update.package")
                 }
-                Button { choosing = true } label: { Label("Choose a Strata package…", systemImage: "folder") }.accessibilityIdentifier("update.choose")
+                Button { choosing = true } label: { Label("Choose a Strata package…", systemImage: "folder").strataActionTarget() }
+                    .buttonStyle(.borderless).accessibilityIdentifier("update.choose")
             } header: { Text("Install a version") } footer: {
                 Text("Strata signs the package with your Apple account and installs it over itself, so no computer is needed. Connect \(StrataVPN.name) first. Your apps, data and settings stay. At the end Strata goes to the Home Screen, because iOS can't replace it while it is open; wait about 30 seconds, then open it again. Packages in Strata's own folder in Files are listed here.")
             }
             if !(message.isEmpty && result.isEmpty), !account.refreshing { Section { Text(message.isEmpty ? result : message).font(.footnote).textSelection(.enabled).accessibilityIdentifier("update.status") } header: { Text(message.isEmpty ? "Last update" : "Status") } }
         }
-        .disabled(account.refreshing)
+        .disabled(actionsLocked)
         .navigationTitle("Update Strata").navigationBarTitleDisplayMode(.inline)
         .task { await search() }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.ipa]) { result in
@@ -669,7 +676,15 @@ struct StrataUpdateView: View {
             }
         }
         .confirmationDialog(title, isPresented: Binding(get: { chosen != nil }, set: { if !$0 { chosen = nil } }), titleVisibility: .visible) {
-            Button("Install") { if let package = chosen { Task { do { message = try await account.updateStrata(package) } catch { message = error.localizedDescription } } }; chosen = nil }
+            Button("Install") {
+                if !actionsLocked, let package = chosen {
+                    Task {
+                        guard !actionsLocked else { message = "Wait for the current operation to finish, then try again."; return }
+                        do { message = try await account.updateStrata(package) } catch { message = error.localizedDescription }
+                    }
+                }
+                chosen = nil
+            }.disabled(actionsLocked)
             Button("Cancel", role: .cancel) { chosen = nil }
         } message: { Text((chosen?.strataRevision ?? 0) < (StrataVersion.revision ?? 0) ? "This is older than the Strata you have. Newer settings may not work in it. Strata goes to the Home Screen at the end." : "Strata goes to the Home Screen at the end. Your apps and data stay.") }
     }
@@ -685,6 +700,7 @@ struct StrataUpdateView: View {
 struct StrataHomeScreenAppsView: View {
     @ObservedObject private var account = StrataAppleAccount.shared
     @ObservedObject private var store = StrataHomeScreenApps.shared
+    @ObservedObject private var refresh = StrataAutoRefresh.shared
     @State private var package: StrataPackage?
     @State private var choosing = false
     @State private var extensions = false
@@ -692,12 +708,16 @@ struct StrataHomeScreenAppsView: View {
     @State private var confirming = false
     @State private var reading = false
     @State private var message = ""
+    private var actionsLocked: Bool {
+        !account.canBeginAccountAction || refresh.isRequestActive
+    }
     var body: some View {
         Form {
             StrataInstallRequirements()
             Section {
                 if reading { HStack(spacing: 10) { ProgressView(); Text("Checking the app…").foregroundStyle(.secondary) } }
-                Button { choosing = true } label: { Label(package == nil ? "Choose an app (.ipa)…" : "Choose another…", systemImage: "folder") }.accessibilityIdentifier("homeapps.choose")
+                Button { choosing = true } label: { Label(package == nil ? "Choose an app (.ipa)…" : "Choose another…", systemImage: "folder").strataActionTarget() }
+                    .buttonStyle(.borderless).disabled(reading).accessibilityIdentifier("homeapps.choose")
                 if let package {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(package.name).font(.headline)
@@ -708,16 +728,16 @@ struct StrataHomeScreenAppsView: View {
                     }
                     Toggle("Extra memory", isOn: $extraMemory)
                     Toggle("Keep widgets and extensions", isOn: $extensions)
-                    Button { if package.warning == nil { install(package) } else { confirming = true } } label: { Label("Install on the Home Screen", systemImage: "square.and.arrow.down.on.square") }
-                        .disabled(!StrataAutoRefresh.shared.nativeReady).accessibilityIdentifier("homeapps.install")
+                    Button { if package.warning == nil { install(package) } else { confirming = true } } label: { Label("Install on the Home Screen", systemImage: "square.and.arrow.down.on.square").strataActionTarget() }
+                        .buttonStyle(.borderless).disabled(!refresh.nativeReady || reading).accessibilityIdentifier("homeapps.install")
                 }
             } header: { Text("Install an app") } footer: {
                 Text("Installing here also adds this app to the refresh list. The app gets its own icon and runs directly in iOS, without Strata. Connect \(StrataVPN.name) first. With a free Apple account iOS allows three such apps at a time, Strata included, and Apple registers at most 10 new apps in 7 days. Apps you add inside Strata have no such limit. Features that need Apple's approval, like notifications from a server or iCloud, don't work in apps signed this way.")
             }
             Section {
                 NavigationLink { StrataLegacyRefreshView() } label: {
-                    Label("Import previous SideStore apps", systemImage: "arrow.down.doc")
-                }
+                    Label("Import previous SideStore apps", systemImage: "arrow.down.doc").strataActionTarget()
+                }.accessibilityIdentifier("homeapps.importPrevious")
             } footer: {
                 Text("Find compatible apps already installed on this iPhone without deleting their data.")
             }
@@ -732,17 +752,24 @@ struct StrataHomeScreenAppsView: View {
                             }
                             if let expires = app.expires { Text(expires > Date() ? (app.profileOnlyCompatibility == true ? "Profile expires " : "Works until ") + expires.formatted(date: .abbreviated, time: .shortened) : "Expired").font(.caption).foregroundStyle(expires > Date() ? Color.secondary : Color.orange) }
                             if let problem = app.problem { Text("Not refreshed: " + problem).font(.caption).foregroundStyle(.orange) }
+                            Button {
+                                if !actionsLocked { store.forget(app.id) }
+                            } label: {
+                                Text("Remove from refresh list").font(.footnote).foregroundStyle(.orange).strataActionTarget()
+                            }.buttonStyle(.borderless).accessibilityIdentifier("homeapps.remove")
                         }
-                        .swipeActions { Button("Remove") { store.forget(app.id) }.tint(.orange) }
+                        .swipeActions(allowsFullSwipe: false) {
+                            if !actionsLocked { Button("Remove") { store.forget(app.id) }.tint(.orange) }
+                        }
                     }
                 } header: { Text("Selected for refresh") } footer: {
-                    Text("Only apps on this list are refreshed. Swipe to remove an app from the list without uninstalling it or deleting its data.")
+                    Text("Only apps on this list are refreshed. Tap Remove from refresh list or swipe to remove an app without uninstalling it or deleting its data.")
                 }
             }
         }
-        .disabled(account.refreshing)
+        .disabled(actionsLocked)
         .confirmationDialog("\(package?.name ?? "This app") may not work", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Install Anyway") { if let package { install(package) } }
+            Button("Install Anyway") { if let package { install(package) } }.disabled(actionsLocked || reading || !refresh.nativeReady)
             Button("Cancel", role: .cancel) {}
         } message: { Text(package?.warning ?? "") }
         .navigationTitle("Home Screen Apps").navigationBarTitleDisplayMode(.inline)
@@ -759,6 +786,7 @@ struct StrataHomeScreenAppsView: View {
     }
     private func install(_ chosen: StrataPackage) {
         Task {
+            guard !actionsLocked, !reading, refresh.nativeReady else { message = "Wait for the current operation to finish, then try again."; return }
             do { message = try await account.installOnHomeScreen(chosen, extensions: extensions, extraMemory: extraMemory); package = nil }
             catch { message = error.localizedDescription }
         }
